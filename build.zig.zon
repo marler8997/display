@@ -1,0 +1,28 @@
+.{
+    .name = .display,
+    .fingerprint = 0xcd172a35038ede6,
+    .version = "0.0.1",
+    .minimum_zig_version = "0.17.0",
+    .zig_version = "0.17.1",
+    .dependencies = .{
+        .linux = .{
+            .url = "git+https://github.com/marler8997/linux-zig#c2fce379895c77ddb3c17b2c56c190223398e2a9",
+            .hash = "linux-0.0.0-S12AGYTbAgDCnwaZv6pu2-djsw-0GeRd7Hu4n-0Xtz7D",
+        },
+        .x11 = .{
+            .url = "git+https://github.com/marler8997/zigx#7c440f17a047ab6a53d12a4acac6e169dbdeae3a",
+            .hash = "x11-0.0.0-yWuw5ti-DgAVheiZC1RB8bz6jYXIyDbbkoJbSUKAEWr-",
+        },
+        .wayland = .{
+            .url = "git+https://github.com/marler8997/wayland-zig#0a51ea236dea44f2bdfd333e94b9b2ccf01dd7c2",
+            .hash = "wayland-0.0.0-nl2ruaCVAQDM1oqeY4Ez4C30myyx6N0TFINhXBsdmZYv",
+        },
+    },
+    .paths = .{
+        "build.zig",
+        "build.zig.zon",
+        "src",
+        "examples",
+        "README.md",
+    },
+}
