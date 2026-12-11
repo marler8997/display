@@ -28,6 +28,7 @@ pub fn Connection(comptime config: display.Config) type {
         presentation_name: ?u32,
         linux_dmabuf_name: ?u32,
         linux_dmabuf_version: u32,
+        syncobj_manager_name: ?u32,
         compositor: wl.object,
         xdg_wm_base: wl.object,
         shm: wl.object,
@@ -42,9 +43,13 @@ pub fn Connection(comptime config: display.Config) type {
         /// before version 4.
         feedback_linux_dmabuf: wl.object,
         feedback: wl.object,
+        /// Null if the compositor has no linux-drm-syncobj-v1, or takes no
+        /// dma-bufs.
+        syncobj_manager: wl.object,
         windows: [window_count]?Window,
-        /// Buffers the app destroyed whose ids the compositor hasn't deleted
-        /// yet, which can still be sent a release made before the destroy.
+        /// Objects the app destroyed whose ids the compositor hasn't deleted
+        /// yet. A buffer among them can still be sent a release made before
+        /// the destroy.
         destroyed: [object_count]Destroyed,
         destroyed_count: u32,
 
@@ -53,14 +58,17 @@ pub fn Connection(comptime config: display.Config) type {
         /// The objects the connection can have at once: the display, registry,
         /// two sync callbacks (the second is made before the first one's id is
         /// deleted), compositor, xdg_wm_base, shm, presentation, linux_dmabuf
-        /// twice and its feedback, then each window's surface, xdg_surface and
-        /// xdg_toplevel, two feedbacks (the next frame's can be made before
-        /// the last one's id is deleted), two delete syncs (likewise), two
-        /// pools, sets of buffers and sets of the dma-buf params that make
-        /// them (the old ones until their ids are deleted), and the forgotten
-        /// feedbacks.
-        const object_count = 11 + window_count *
-            (3 + 2 + 2 + 2 + 4 * display.max_window_images + display.max_forgotten_feedbacks);
+        /// twice and its feedback, the syncobj manager, then each window's
+        /// surface, xdg_surface and xdg_toplevel, two feedbacks (the next
+        /// frame's can be made before the last one's id is deleted), two
+        /// delete syncs (likewise), two pools, two sets of buffers and of
+        /// their timelines (the old ones until their ids are deleted), its
+        /// syncobj surface, one set of the dma-buf params that make the
+        /// buffers, and the forgotten feedbacks. New buffers wait for every
+        /// old object's id to be deleted, so the old params and syncobj
+        /// surface are gone before new ones are made.
+        const object_count = 12 + window_count *
+            (3 + 2 + 2 + 2 + 1 + 5 * display.max_window_images + display.max_forgotten_feedbacks);
 
         const Destroyed = struct { object: wl.object, window: config.WindowId };
 
@@ -83,6 +91,11 @@ pub fn Connection(comptime config: display.Config) type {
             pool_size: u32,
             buffers: [display.max_window_images]wl.object,
             buffer_count: u8,
+            /// Null unless the buffers came from images with timelines, then
+            /// the surface's wp_linux_drm_syncobj_surface_v1, with each
+            /// buffer's timeline in timelines.
+            syncobj_surface: wl.object,
+            timelines: [display.max_window_images]wl.object,
             buffer_size: display.WindowSize,
             /// Objects of the window's old buffers whose ids aren't deleted
             /// yet. Until they are, new images wait in replacement, so a
@@ -139,6 +152,7 @@ pub fn Connection(comptime config: display.Config) type {
                 .presentation_name = null,
                 .linux_dmabuf_name = null,
                 .linux_dmabuf_version = 0,
+                .syncobj_manager_name = null,
                 .compositor = .null,
                 .xdg_wm_base = .null,
                 .shm = .null,
@@ -146,6 +160,7 @@ pub fn Connection(comptime config: display.Config) type {
                 .linux_dmabuf = .null,
                 .feedback_linux_dmabuf = .null,
                 .feedback = .null,
+                .syncobj_manager = .null,
                 .windows = @splat(null),
                 .destroyed = undefined,
                 .destroyed_count = 0,
@@ -204,6 +219,8 @@ pub fn Connection(comptime config: display.Config) type {
                 .pool_size = 0,
                 .buffers = undefined,
                 .buffer_count = 0,
+                .syncobj_surface = .null,
+                .timelines = undefined,
                 .buffer_size = undefined,
                 .deleting = 0,
                 .replacement = null,
@@ -312,7 +329,7 @@ pub fn Connection(comptime config: display.Config) type {
                     try c.replaceBuffers(window_id, &images);
                     return .{ .window_buffers = .{
                         .window = window_id,
-                        .buffers = @ptrCast(window.buffers[0..window.buffer_count]),
+                        .buffers = windowBuffers(window),
                     } };
                 },
                 else => return unexpected(err, sender, opcode),
@@ -331,6 +348,9 @@ pub fn Connection(comptime config: display.Config) type {
                     if (std.mem.eql(u8, interface, wl.linux_dmabuf.name)) {
                         c.linux_dmabuf_name = name;
                         c.linux_dmabuf_version = version;
+                    }
+                    if (std.mem.eql(u8, interface, wl.linux_drm_syncobj_manager.name)) {
+                        c.syncobj_manager_name = name;
                     }
                     return null;
                 },
@@ -386,9 +406,18 @@ pub fn Connection(comptime config: display.Config) type {
                         );
                     }
                 }
+                // it's for dma-bufs only
+                if (c.linux_dmabuf != .null) if (c.syncobj_manager_name) |name| {
+                    c.syncobj_manager = try c.bind(
+                        err,
+                        writer,
+                        wl.linux_drm_syncobj_manager.name,
+                        name,
+                    );
+                };
                 c.sync_callback = c.newId();
                 try wl.display.sync(writer, .display, c.sync_callback);
-                return null;
+                return if (c.syncobj_manager != .null) .explicit_sync else null;
             }
             if (sender == c.linux_dmabuf) switch (opcode) {
                 // the formats, each again in a modifier event
@@ -511,8 +540,9 @@ pub fn Connection(comptime config: display.Config) type {
                 };
                 for (window.buffers[0..window.buffer_count], 0..) |buffer, buffer_index| {
                     if (sender != buffer) continue;
-                    // the renderer's buffer indices are the replacement's already
-                    if (window.replacement != null) {
+                    // the renderer's buffer indices are the replacement's
+                    // already, and a release point stands in for a release
+                    if (window.replacement != null or window.syncobj_surface != .null) {
                         try reader.discardAll(size -| 8);
                         return null;
                     }
@@ -600,7 +630,8 @@ pub fn Connection(comptime config: display.Config) type {
             c: *Self,
             id: config.WindowId,
             images: display.WindowImages,
-        ) error{WriteFailed}!?[]const u32 {
+        ) error{WriteFailed}!?display.WindowBuffers {
+            c.checkImages(&images);
             const window = &c.windows[@backingInt(id)].?;
             if (window.deleting != 0) {
                 window.replacement = images;
@@ -611,7 +642,47 @@ pub fn Connection(comptime config: display.Config) type {
                 return null;
             }
             try c.replaceBuffers(id, &images);
-            return @ptrCast(window.buffers[0..window.buffer_count]);
+            return windowBuffers(window);
+        }
+
+        /// Here rather than where the images are used, which can be after
+        /// the call that passed them.
+        fn checkImages(c: *const Self, images: *const display.WindowImages) void {
+            const count = switch (images.memory) {
+                .shm => |*shm| shm.offsets.len,
+                .dmabuf => |*dmabuf| count: {
+                    if (c.linux_dmabuf == .null) std.debug.panic(
+                        "dma-buf images for a window, but the compositor takes no dma-bufs",
+                        .{},
+                    );
+                    if (dmabuf.timelines.len != 0) {
+                        if (dmabuf.timelines.len != dmabuf.fds.len) std.debug.panic(
+                            "{d} timelines for {d} dma-buf images",
+                            .{ dmabuf.timelines.len, dmabuf.fds.len },
+                        );
+                        if (c.syncobj_manager == .null) std.debug.panic(
+                            "timelines for a window's images, but the compositor has no " ++
+                                "linux-drm-syncobj-v1, see .explicit_sync",
+                            .{},
+                        );
+                    }
+                    break :count dmabuf.fds.len;
+                },
+            };
+            if (count > display.max_window_images) std.debug.panic(
+                "{d} images for a window, at most {d}",
+                .{ count, display.max_window_images },
+            );
+        }
+
+        fn windowBuffers(window: *const Window) display.WindowBuffers {
+            return .{
+                .ids = @ptrCast(window.buffers[0..window.buffer_count]),
+                .explicit_sync = if (window.syncobj_surface == .null) null else .{
+                    .surface = @backingInt(window.syncobj_surface),
+                    .timelines = @ptrCast(window.timelines[0..window.buffer_count]),
+                },
+            };
         }
 
         pub fn writePresent(c: *Self, id: config.WindowId, index: u32) error{WriteFailed}!void {
@@ -620,6 +691,10 @@ pub fn Connection(comptime config: display.Config) type {
             if (index >= window.buffer_count) std.debug.panic(
                 "writePresent of buffer {d} of window {t}, which has {d}",
                 .{ index, id, window.buffer_count },
+            );
+            if (window.syncobj_surface != .null) std.debug.panic(
+                "writePresent of window {t}, whose buffers have timelines",
+                .{id},
             );
             const writer = &c.stream_writer.interface;
             try wl.surface.attach(writer, window.surface, window.buffers[index], 0, 0);
@@ -650,6 +725,23 @@ pub fn Connection(comptime config: display.Config) type {
             for (window.buffers[0..window.buffer_count]) |buffer| {
                 try wl.buffer.destroy(writer, buffer);
                 c.addDestroyed(buffer, id);
+            }
+            if (window.syncobj_surface != .null) {
+                for (window.timelines[0..window.buffer_count]) |timeline| {
+                    try wl.linux_drm_syncobj_timeline.destroy(writer, timeline);
+                    c.addDestroyed(timeline, id);
+                }
+            }
+            const timelines = switch (images.memory) {
+                .shm => &.{},
+                .dmabuf => |*dmabuf| dmabuf.timelines,
+            };
+            // with a syncobj surface, a commit of a buffer without release
+            // points is a protocol error
+            if (timelines.len == 0 and window.syncobj_surface != .null) {
+                try wl.linux_drm_syncobj_surface.destroy(writer, window.syncobj_surface);
+                c.addDestroyed(window.syncobj_surface, id);
+                window.syncobj_surface = .null;
             }
             window.buffer_size = .{ .width = images.width, .height = images.height };
             switch (images.memory) {
@@ -688,10 +780,6 @@ pub fn Connection(comptime config: display.Config) type {
             height: u16,
             images: *const display.WindowImages.Shm,
         ) error{WriteFailed}!void {
-            if (images.offsets.len > display.max_window_images) std.debug.panic(
-                "{d} images for a window, at most {d}",
-                .{ images.offsets.len, display.max_window_images },
-            );
             const writer = &c.stream_writer.interface;
             if (window.pool != .null and images.size > window.pool_size) {
                 try wl.shm_pool.destroy(writer, window.pool);
@@ -743,14 +831,6 @@ pub fn Connection(comptime config: display.Config) type {
             height: u16,
             images: *const display.WindowImages.Dmabuf,
         ) error{WriteFailed}!void {
-            if (images.fds.len > display.max_window_images) std.debug.panic(
-                "{d} images for a window, at most {d}",
-                .{ images.fds.len, display.max_window_images },
-            );
-            if (c.linux_dmabuf == .null) std.debug.panic(
-                "dma-buf images for a window, but the compositor takes no dma-bufs",
-                .{},
-            );
             const writer = &c.stream_writer.interface;
             for (
                 images.fds,
@@ -795,6 +875,35 @@ pub fn Connection(comptime config: display.Config) type {
                 c.addDestroyed(params, id);
             }
             window.buffer_count = @intCast(images.fds.len);
+            if (images.timelines.len == 0) return;
+            for (images.timelines, window.timelines[0..images.timelines.len]) |fd, *timeline| {
+                timeline.* = c.newId();
+                // the fd goes in a sendmsg of its own, after what's written
+                try writer.flush();
+                wl.linux_drm_syncobj_manager.import_timeline(
+                    c.io,
+                    c.stream,
+                    c.syncobj_manager,
+                    timeline.*,
+                    fd,
+                ) catch |e| switch (e) {
+                    // a blocking unix socket sends a message this small whole
+                    error.WriteTruncated => unreachable,
+                    else => |write_error| {
+                        c.stream_writer.err = write_error;
+                        return error.WriteFailed;
+                    },
+                };
+            }
+            if (window.syncobj_surface == .null) {
+                window.syncobj_surface = c.newId();
+                try wl.linux_drm_syncobj_manager.get_surface(
+                    writer,
+                    c.syncobj_manager,
+                    window.syncobj_surface,
+                    window.surface,
+                );
+            }
         }
 
         fn newId(c: *Self) wl.object {
@@ -916,7 +1025,7 @@ fn showDialog(
             }
         },
         .window_buffers => |window_buffers| {
-            try commitDialog(writer, surface, window_buffers.buffers[0], size);
+            try commitDialog(writer, surface, window_buffers.buffers.ids[0], size);
         },
         .close => return,
         else => |event| dialog_log.debug("discarding the {t} event", .{event}),
@@ -998,7 +1107,7 @@ fn writeDialogBuffer(
             .offsets = &.{0},
         } },
     }) orelse return null;
-    return buffers[0];
+    return buffers.ids[0];
 }
 
 /// Black text on white, in XRGB8888, clipped to size.
@@ -1088,6 +1197,7 @@ test "a feedback for a restarted renderer's frame is ignored" {
         .presentation_name = null,
         .linux_dmabuf_name = null,
         .linux_dmabuf_version = 0,
+        .syncobj_manager_name = null,
         .compositor = @fromBackingInt(2),
         .xdg_wm_base = @fromBackingInt(3),
         .shm = @fromBackingInt(4),
@@ -1095,6 +1205,7 @@ test "a feedback for a restarted renderer's frame is ignored" {
         .linux_dmabuf = .null,
         .feedback_linux_dmabuf = .null,
         .feedback = .null,
+        .syncobj_manager = .null,
         .windows = @splat(null),
         .destroyed = undefined,
         .destroyed_count = 0,

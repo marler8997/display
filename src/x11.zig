@@ -823,7 +823,7 @@ pub fn Connection(comptime config: display.Config) type {
             c: *Self,
             id: config.WindowId,
             images: display.WindowImages,
-        ) error{WriteFailed}!?[]const u32 {
+        ) error{WriteFailed}!?display.WindowBuffers {
             const window = c.windowId(id, "writeWindowBuffers");
             const shm = c.shm orelse std.debug.panic(
                 "writeWindowBuffers on an X server without MIT-SHM 1.2, see checkPresent",
@@ -868,7 +868,7 @@ pub fn Connection(comptime config: display.Config) type {
             buffers.size = .{ .width = images.width, .height = images.height };
             buffers.count = @intCast(memory.offsets.len);
             buffers.serials = @splat(0);
-            return buffers.ids[0..buffers.count];
+            return .{ .ids = buffers.ids[0..buffers.count], .explicit_sync = null };
         }
 
         pub fn writePresent(c: *Self, id: config.WindowId, index: u32) error{WriteFailed}!void {

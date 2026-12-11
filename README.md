@@ -89,11 +89,12 @@ the server never gets your requests.
 | `.created` | The server has the window. It carries the window's handle, size, and scale. |
 | `.resize` | The window's size changed. |
 | `.shown` | The window's last frame was shown. |
-| `.buffer_released` | The server is done reading one of the window's buffers. |
+| `.buffer_released` | The server is done reading one of the window's buffers. None comes for buffers with explicit sync. |
 | `.close` | The user asked to close the window. |
 | `.pointer` | With the `pointer` option, the pointer moved, a button changed, or the wheel turned. X11 only. |
 | `.window_buffers` | Wayland only. The buffers that `writeWindowBuffers` deferred now exist. |
 | `.dmabuf_modifier`, `.dmabuf_main_device` | Wayland only, before `.ready`. They describe the dma-bufs the compositor takes. |
+| `.explicit_sync` | Wayland only, before `.ready`. The compositor takes a DRM timeline with each dma-buf image, for explicit sync. |
 | `.destroyed` | X11 only. Another client destroyed the window. |
 | `.x11_error` | X11 only. The server failed a request. |
 | `.x11_reply` | X11 only. The server replied to a request your app sent itself. |

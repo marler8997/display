@@ -84,6 +84,8 @@ const Frames = struct {
     in_flight: bool = false,
     busy: [image_count]bool = @splat(false),
     dirty: bool = false,
+    /// writeWindowBuffers can read them after it returns.
+    offsets: [image_count]u32 = undefined,
 
     fn imageSize(frames: *const Frames) u32 {
         return @as(u32, frames.size.width) * frames.size.height * 4;
@@ -105,8 +107,7 @@ const Frames = struct {
             frames.memfd_size = needed;
             frames.memory = try std.posix.mmap(null, needed, .{ .READ = true, .WRITE = true }, .{ .TYPE = .SHARED }, frames.memfd, 0);
         }
-        var offsets: [image_count]u32 = undefined;
-        for (&offsets, 0..) |*offset, index| offset.* = @intCast(index * frames.imageSize());
+        for (&frames.offsets, 0..) |*offset, index| offset.* = @intCast(index * frames.imageSize());
         const buffers = try connection.writeWindowBuffers(.main, .{
             .width = size.width,
             .height = size.height,
@@ -114,7 +115,7 @@ const Frames = struct {
                 .memfd = frames.memfd,
                 .size = frames.memfd_size,
                 .stride = @as(u32, size.width) * 4,
-                .offsets = &offsets,
+                .offsets = &frames.offsets,
             } },
         });
         frames.ready = buffers != null;

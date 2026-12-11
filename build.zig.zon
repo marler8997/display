@@ -10,12 +10,12 @@
             .hash = "linux-0.0.0-S12AGYTbAgDCnwaZv6pu2-djsw-0GeRd7Hu4n-0Xtz7D",
         },
         .x11 = .{
-            .url = "git+https://github.com/marler8997/zigx#7c440f17a047ab6a53d12a4acac6e169dbdeae3a",
-            .hash = "x11-0.0.0-yWuw5ti-DgAVheiZC1RB8bz6jYXIyDbbkoJbSUKAEWr-",
+            .url = "git+https://github.com/marler8997/zigx#06e6de66c48f3e9956cdea6c919e0bd4b8002ddc",
+            .hash = "x11-0.0.0-yWuw5snFDgAfC5JzOldkVhVG3NRhtZV9lEa6g0ACXNKf",
         },
         .wayland = .{
-            .url = "git+https://github.com/marler8997/wayland-zig#0a51ea236dea44f2bdfd333e94b9b2ccf01dd7c2",
-            .hash = "wayland-0.0.0-nl2ruaCVAQDM1oqeY4Ez4C30myyx6N0TFINhXBsdmZYv",
+            .url = "git+https://github.com/marler8997/wayland-zig#97e7ea8cc207b812ac21938f6771f49aa17eaa70",
+            .hash = "wayland-0.0.0-nl2ruXuaAQBQGRj0XtK5Oot-yP_YMVMI2M79MVc4NZLm",
         },
     },
     .paths = .{

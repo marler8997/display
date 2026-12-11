@@ -140,19 +140,21 @@ pub fn configure(config: Config) type {
 
             /// Makes a buffer from each of the images, the window's frames
             /// for writePresent, and destroys the window's old ones. Returns
-            /// the new buffers' ids, in the images' order. On Wayland, if
+            /// the new buffers. On Wayland, if
             /// the ids of the window's last old buffers aren't deleted yet,
             /// it returns null and does that once they are, with the images
             /// from its last call, reported by a .window_buffers event.
             /// Either way it sends their requests before it gives their ids,
             /// which a renderer can use at once. X11 takes shm images only,
             /// with a stride of 4 bytes per pixel. Call it only with no
-            /// frame in flight.
+            /// frame in flight. The images' slices and fds must stay valid
+            /// until it returns buffers, the .window_buffers event, or
+            /// forgetRenderer.
             pub fn writeWindowBuffers(
                 c: *Connection,
                 id: config.WindowId,
                 images: display.WindowImages,
-            ) error{WriteFailed}!?[]const u32 {
+            ) error{WriteFailed}!?display.WindowBuffers {
                 return switch (c.*) {
                     inline else => |*b| b.writeWindowBuffers(id, images),
                 };
@@ -160,7 +162,9 @@ pub fn configure(config: Config) type {
 
             /// Shows buffer `index` of the window's buffers as its next
             /// frame. The buffer is the display server's until a
-            /// .buffer_released for it. On Wayland, call it only after the
+            /// .buffer_released for it. Not for buffers with timelines,
+            /// whose renderer sets each commit's points. On Wayland, call
+            /// it only after the
             /// window's .created, and writePresentationFeedback first for
             /// the frame's .shown.
             pub fn writePresent(
@@ -230,6 +234,7 @@ pub fn configure(config: Config) type {
         pub const WindowSize = display.WindowSize;
         pub const WindowHandle = display.WindowHandle;
         pub const WindowImages = display.WindowImages;
+        pub const WindowBuffers = display.WindowBuffers;
         pub const Event = union(enum) {
             /// Wayland: one of the modifiers the compositor takes for XRGB8888
             /// dma-bufs, all before .ready. X11 has none: the renderer asks
@@ -238,9 +243,12 @@ pub fn configure(config: Config) type {
             /// Wayland: the compositor's main GPU, a dev_t, from linux-dmabuf's
             /// default feedback, before .ready. None before linux-dmabuf 4.
             dmabuf_main_device: u64,
+            /// Wayland: the compositor takes linux-drm-syncobj-v1 timelines
+            /// with dma-buf images, before .ready.
+            explicit_sync,
             /// The connection's setup is done, so windows can be created, and on
             /// X11 the extensions are known. It comes once, after only
-            /// dmabuf_modifier and dmabuf_main_device events.
+            /// dmabuf_modifier, dmabuf_main_device and explicit_sync events.
             ready,
             /// The display server has the window: on X11 the window's first
             /// property was set, on Wayland the first configure was acked.
@@ -257,11 +265,10 @@ pub fn configure(config: Config) type {
             /// The window's last frame was shown.
             shown: config.WindowId,
             /// The display server is done reading one of the window's
-            /// buffers.
+            /// buffers. None comes for buffers with explicit sync.
             buffer_released: struct { window: config.WindowId, index: u32 },
-            /// Wayland: the ids of the buffers writeWindowBuffers made later, in
-            /// the images' order.
-            window_buffers: struct { window: config.WindowId, buffers: []const u32 },
+            /// Wayland: the buffers writeWindowBuffers made later.
+            window_buffers: struct { window: config.WindowId, buffers: display.WindowBuffers },
             /// The user asked to close the window.
             close: config.WindowId,
             /// X11: another client destroyed the window, maybe before its
@@ -431,7 +438,22 @@ pub const WindowImages = struct {
         modifiers: []const u64,
         offsets: []const u32,
         strides: []const u32,
+        /// Empty, or a DRM syncobj timeline for each image, whose points
+        /// the renderer sets for explicit sync, see .explicit_sync.
+        timelines: []const std.os.linux.fd_t,
     };
+};
+
+/// A window's buffers, from writeWindowBuffers or .window_buffers.
+pub const WindowBuffers = struct {
+    /// The buffers' ids, in the images' order.
+    ids: []const u32,
+    /// With timelines: the window's wp_linux_drm_syncobj_surface_v1, and
+    /// each buffer's wp_linux_drm_syncobj_timeline_v1, in the images' order.
+    /// The renderer sets an acquire and a release point at each commit.
+    explicit_sync: ?ExplicitSync,
+
+    pub const ExplicitSync = struct { surface: u32, timelines: []const u32 };
 };
 
 pub const max_window_images = 2;
