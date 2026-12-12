@@ -232,7 +232,6 @@ fn createGlyphCursor(sink: *x11.RequestSink, cursor: x11.Cursor, font: x11.Font,
 }
 
 pub fn Connection(comptime config: display.Config) type {
-    const window_count = @typeInfo(config.WindowId).@"enum".field_names.len;
     return struct {
         io: std.Io,
         stream: std.Io.net.Stream,
@@ -266,12 +265,13 @@ pub fn Connection(comptime config: display.Config) type {
         present: ?x11.Extension,
         /// Null without DRI3.
         dri3: ?Dri3,
-        windows: [window_count]Window,
+        /// Window i's state is windows[i], races[i] and buffers[i].
+        windows: []Window,
         /// Set when another client destroys a window, until the server is
         /// past the requests sent before the app got .destroyed: messages
         /// naming the window's ids for those requests are the old window's,
         /// also once the app creates it again.
-        races: [window_count]?Race,
+        races: []?Race,
         /// The sequences of the requests this library sent to make the
         /// server send a message past a race, whose replies are still to
         /// come, oldest first. Other replies are the app's.
@@ -281,14 +281,50 @@ pub fn Connection(comptime config: display.Config) type {
         /// The last renderer connectRenderer made a connection for, the top
         /// 8 bits of its Present serials, never app_generation.
         renderer_generation: u8 = app_generation,
-        buffers: [window_count]Buffers = @splat(.{}),
+        buffers: []Buffers,
         gc_created: bool = false,
         /// The low 24 bits of writePresent's last serial, never 0.
         present_count: u24 = 0,
 
         const Self = @This();
 
-        const Buffers = struct {
+        /// Room for the connection's per-window state, each slice
+        /// storageCount long. The app's, so it stays put when the connection
+        /// moves.
+        pub const Storage = struct {
+            windows: []Window,
+            races: []?Race,
+            buffers: []Buffers,
+            sync_sequences: []u16,
+        };
+        pub const StorageField = std.meta.FieldEnum(Storage);
+
+        pub fn storageCount(window_count: usize, field: StorageField) usize {
+            return switch (field) {
+                .windows, .races, .buffers => window_count,
+                .sync_sequences => 2 * window_count,
+            };
+        }
+
+        pub fn Arrays(comptime window_count: usize) type {
+            return struct {
+                windows: [window_count]Window,
+                races: [window_count]?Race,
+                buffers: [window_count]Buffers,
+                sync_sequences: [storageCount(window_count, .sync_sequences)]u16,
+
+                pub fn storage(arrays: *@This()) Storage {
+                    return .{
+                        .windows = &arrays.windows,
+                        .races = &arrays.races,
+                        .buffers = &arrays.buffers,
+                        .sync_sequences = &arrays.sync_sequences,
+                    };
+                }
+            };
+        }
+
+        pub const Buffers = struct {
             count: u8 = 0,
             size: display.WindowSize = undefined,
             offsets: [display.max_window_images]u32 = undefined,
@@ -305,14 +341,14 @@ pub fn Connection(comptime config: display.Config) type {
         /// Two per window: one destroyed, created again and destroyed again
         /// before the first sync's reply. More fails.
         const Syncs = struct {
-            sequences: [2 * window_count]u16 = undefined,
+            sequences: []u16,
             len: usize = 0,
 
             fn push(syncs: *Syncs, err: *display.EventError, sequence: u16) error{Error}!void {
                 if (syncs.len == syncs.sequences.len) {
                     err.* = .{ .x11_unexpected = .print(
                         "{d} races at once, for {d} windows",
-                        .{ syncs.len + 1, window_count },
+                        .{ syncs.len + 1, syncs.sequences.len / 2 },
                     ) };
                     return error.Error;
                 }
@@ -335,38 +371,44 @@ pub fn Connection(comptime config: display.Config) type {
         /// then the GC that copies the images into the pixmaps, and with
         /// pointer, the cursor and the cursor font it's made from. appId
         /// gives the app the rest.
-        const library_ids = gc_id_index + 1 + 2 * @as(u32, @intFromBool(config.pointer));
-        const gc_id_index = window_count * (3 + display.max_window_images);
-        const cursor_id_index = gc_id_index + 1;
+        /// readSetup checks the X server gave this many ids, so each fits
+        /// its range.
+        fn libraryIds(c: *const Self) usize {
+            return c.gcIdIndex() + 1 + 2 * @as(usize, @intFromBool(config.pointer));
+        }
+
+        fn gcIdIndex(c: *const Self) usize {
+            return c.windows.len * (3 + display.max_window_images);
+        }
 
         /// An id for the app's own resources, from the top of the range,
         /// which this library doesn't use. index counts from 0.
         pub fn appId(c: *const Self, index: u32) x11.Resource {
-            if (index >= c.ids.capacity() - library_ids) std.debug.panic(
+            if (index >= c.ids.capacity() - c.libraryIds()) std.debug.panic(
                 "app id {d}, but the X server gave {d} ids and the display library uses {d}",
-                .{ index, c.ids.capacity(), library_ids },
+                .{ index, c.ids.capacity(), c.libraryIds() },
             );
             return c.ids.addAssumeCapacity(@intCast(c.ids.capacity() - 1 - index));
         }
 
         fn cursorId(c: *const Self) x11.Cursor {
-            return @fromBackingInt(@backingInt(c.ids.addAssumeCapacity(cursor_id_index)));
+            return @fromBackingInt(@backingInt(c.ids.addAssumeCapacity(@intCast(c.gcIdIndex() + 1))));
         }
 
         fn cursorFontId(c: *const Self) x11.Font {
-            return @fromBackingInt(@backingInt(c.ids.addAssumeCapacity(cursor_id_index + 1)));
+            return @fromBackingInt(@backingInt(c.ids.addAssumeCapacity(@intCast(c.gcIdIndex() + 2))));
         }
 
         fn gcId(c: *const Self) x11.GraphicsContext {
-            return c.ids.addAssumeCapacity(gc_id_index).graphicsContext();
+            return c.ids.addAssumeCapacity(@intCast(c.gcIdIndex())).graphicsContext();
         }
 
         fn segId(c: *const Self, id: config.WindowId) u32 {
-            return @backingInt(c.ids.addAssumeCapacity(@intCast(2 * window_count + @backingInt(id))));
+            return @backingInt(c.ids.addAssumeCapacity(@intCast(2 * c.windows.len + @backingInt(id))));
         }
 
         fn pixmapId(c: *const Self, id: config.WindowId, index: usize) x11.Pixmap {
-            return c.ids.addAssumeCapacity(@intCast(3 * window_count + @as(usize, @backingInt(id)) * display.max_window_images + index)).pixmap();
+            return c.ids.addAssumeCapacity(@intCast(3 * c.windows.len + @as(usize, @backingInt(id)) * display.max_window_images + index)).pixmap();
         }
 
         /// This library never destroys a window: window i is id i, and its
@@ -408,7 +450,15 @@ pub fn Connection(comptime config: display.Config) type {
             io: std.Io,
             stream_reader: *std.Io.net.Stream.Reader,
             stream_writer: *std.Io.net.Stream.Writer,
+            storage: Storage,
         ) error{Error}!Self {
+            inline for (@typeInfo(Storage).@"struct".field_names) |name| {
+                const count = storageCount(storage.windows.len, @field(StorageField, name));
+                if (@field(storage, name).len != count) std.debug.panic(
+                    "storage for {d} windows has {d} " ++ name ++ ", not {d}",
+                    .{ storage.windows.len, @field(storage, name).len, count },
+                );
+            }
             stream_reader.*, _ = x11.draft.connect(
                 io,
                 env.display,
@@ -443,11 +493,15 @@ pub fn Connection(comptime config: display.Config) type {
                 .shm = undefined,
                 .present = undefined,
                 .dri3 = undefined,
-                .windows = @splat(.not_created),
-                .races = @splat(null),
-                .syncs = .{},
+                .windows = storage.windows,
+                .races = storage.races,
+                .buffers = storage.buffers,
+                .syncs = .{ .sequences = storage.sync_sequences },
                 .message_sequence = 0,
             };
+            @memset(c.windows, .not_created);
+            @memset(c.races, null);
+            @memset(c.buffers, .{});
             c.readSetup(&c.stream_reader.interface) catch |e| {
                 err.* = .{ .x11_setup = e };
                 return error.Error;
@@ -505,11 +559,11 @@ pub fn Connection(comptime config: display.Config) type {
                 setup_header.resource_id_base,
                 setup_header.resource_id_mask,
             );
-            if (c.ids.capacity() < library_ids) {
+            if (c.ids.capacity() < c.libraryIds()) {
                 std.log.err("the X server gave {} ids, the app's {} windows need {}", .{
                     c.ids.capacity(),
-                    window_count,
-                    library_ids,
+                    c.windows.len,
+                    c.libraryIds(),
                 });
                 return error.Unsupported;
             }
@@ -754,11 +808,11 @@ pub fn Connection(comptime config: display.Config) type {
             switch (c.windows[@backingInt(id)]) {
                 .not_created, .destroyed => {},
                 .create_sent, .created => std.debug.panic(
-                    "writeCreateWindow of window {t}, which is created",
-                    .{id},
+                    "writeCreateWindow of window {d}, which is created",
+                    .{@backingInt(id)},
                 ),
             }
-            const window = c.ids.addAssumeCapacity(@backingInt(id)).window();
+            const window = c.ids.addAssumeCapacity(@intCast(@backingInt(id))).window();
             try c.sink.CreateWindow(.{
                 .window_id = window,
                 .parent_window_id = c.root,
@@ -785,8 +839,8 @@ pub fn Connection(comptime config: display.Config) type {
             if (c.present) |present| try x11.present.selectInput(
                 &c.sink,
                 present.opcode_base,
-                // init checks there are 2 * window_count ids
-                @backingInt(c.ids.addAssumeCapacity(@intCast(window_count + @backingInt(id)))),
+                // readSetup checks there are 2 ids per window
+                @backingInt(c.ids.addAssumeCapacity(@intCast(c.windows.len + @backingInt(id)))),
                 window,
                 // idle for the app's own presents, .x11_pixmap_idle
                 .{ .complete_notify = true, .idle_notify = true },
@@ -875,8 +929,8 @@ pub fn Connection(comptime config: display.Config) type {
             const window = c.windowId(id, "writePresent");
             const buffers = &c.buffers[@backingInt(id)];
             if (index >= buffers.count) std.debug.panic(
-                "writePresent of buffer {d} of window {t}, which has {d}",
-                .{ index, id, buffers.count },
+                "writePresent of buffer {d} of window {d}, which has {d}",
+                .{ index, @backingInt(id), buffers.count },
             );
             const present = c.present orelse std.debug.panic(
                 "writePresent on an X server without Present, see checkPresent",
@@ -1072,8 +1126,8 @@ pub fn Connection(comptime config: display.Config) type {
                         .created => {
                             if (event.atom == c.wm_protocols) {
                                 err.* = .{ .x11_unexpected = .print(
-                                    "WM_PROTOCOLS of window {t} changed after it was set",
-                                    .{id},
+                                    "WM_PROTOCOLS of window {d} changed after it was set",
+                                    .{@backingInt(id)},
                                 ) };
                                 return error.Error;
                             }
@@ -1116,8 +1170,8 @@ pub fn Connection(comptime config: display.Config) type {
                         .create_sent, .created => {},
                         .destroyed => {
                             err.* = .{ .x11_unexpected = .print(
-                                "a second DestroyNotify for window {t}",
-                                .{id},
+                                "a second DestroyNotify for window {d}",
+                                .{@backingInt(id)},
                             ) };
                             return error.Error;
                         },
@@ -1263,7 +1317,7 @@ pub fn Connection(comptime config: display.Config) type {
             window: x11.Window,
         ) error{Error}!config.WindowId {
             if (c.ids.offset(@fromBackingInt(@backingInt(window)))) |offset| {
-                if (offset < window_count) return @fromBackingInt(@intCast(offset));
+                if (offset < c.windows.len) return @fromBackingInt(@intCast(offset));
             }
             err.* = .{ .x11_foreign_window = window };
             return error.Error;
@@ -1293,8 +1347,8 @@ pub fn Connection(comptime config: display.Config) type {
         /// for a request sent before the window was destroyed.
         fn raceError(c: *const Self, x11_error: x11.servermsg.Error) bool {
             const offset = c.ids.offset(@fromBackingInt(x11_error.generic)) orelse return false;
-            if (offset >= 2 * window_count) return false;
-            return c.oldWindowMessage(@fromBackingInt(@intCast(offset % window_count)));
+            if (offset >= 2 * c.windows.len) return false;
+            return c.oldWindowMessage(@fromBackingInt(@intCast(offset % c.windows.len)));
         }
 
         /// Whether the message being handled, which names the window, is for
@@ -1308,7 +1362,7 @@ pub fn Connection(comptime config: display.Config) type {
             c.message_sequence = sequence;
             // messages come in the order the server took the requests, so
             // one past a race comes after every message in it
-            for (&c.races) |*maybe_race| {
+            for (c.races) |*maybe_race| {
                 const race = maybe_race.* orelse continue;
                 if (!race.contains(sequence)) maybe_race.* = null;
             }
@@ -1317,13 +1371,13 @@ pub fn Connection(comptime config: display.Config) type {
         fn windowId(c: *const Self, id: config.WindowId, comptime api: []const u8) x11.Window {
             return switch (c.windows[@backingInt(id)]) {
                 .not_created => std.debug.panic(
-                    api ++ " of window {t}, which isn't created",
-                    .{id},
+                    api ++ " of window {d}, which isn't created",
+                    .{@backingInt(id)},
                 ),
-                .create_sent, .created => c.ids.addAssumeCapacity(@backingInt(id)).window(),
+                .create_sent, .created => c.ids.addAssumeCapacity(@intCast(@backingInt(id))).window(),
                 .destroyed => std.debug.panic(
-                    api ++ " of window {t} after its .destroyed",
-                    .{id},
+                    api ++ " of window {d} after its .destroyed",
+                    .{@backingInt(id)},
                 ),
             };
         }
@@ -1342,6 +1396,7 @@ pub fn errorDialog(
     var write_buffer: [display.write_buffer_size]u8 = undefined;
     var stream_reader = display.initReader(&read_buffer);
     var stream_writer = display.initWriter(&write_buffer);
+    var arrays: DialogConnection.Arrays(1) = undefined;
     var c = blk: {
         var connect_err: display.ConnectError = undefined;
         break :blk DialogConnection.connect(
@@ -1350,6 +1405,7 @@ pub fn errorDialog(
             io,
             &stream_reader,
             &stream_writer,
+            arrays.storage(),
         ) catch {
             err.* = .{ .connect = connect_err };
             return error.Error;
@@ -1526,7 +1582,12 @@ test "a CompleteNotify for a restarted renderer's presents is ignored" {
     }
     var stream_reader: std.Io.net.Stream.Reader = undefined;
     stream_reader.interface = .fixed(std.mem.asBytes(&bytes));
-    var c: Connection(.{ .WindowId = enum { only } }) = .{
+    const Test = Connection(.{ .WindowId = enum { only } });
+    var windows: [1]Test.Window = .{.{ .created = .{ .width = 1, .height = 1 } }};
+    var races: [1]?Test.Race = .{null};
+    var buffers: [1]Test.Buffers = .{.{}};
+    var sync_sequences: [2]u16 = undefined;
+    var c: Test = .{
         .io = undefined,
         .stream = undefined,
         .stream_reader = &stream_reader,
@@ -1548,9 +1609,10 @@ test "a CompleteNotify for a restarted renderer's presents is ignored" {
         .shm = null,
         .present = .{ .opcode_base = opcode_base, .event_base = 0, .error_base = 0 },
         .dri3 = null,
-        .windows = .{.{ .created = .{ .width = 1, .height = 1 } }},
-        .races = @splat(null),
-        .syncs = .{},
+        .windows = &windows,
+        .races = &races,
+        .buffers = &buffers,
+        .syncs = .{ .sequences = &sync_sequences },
         .message_sequence = 0,
         .renderer_generation = 2,
     };
@@ -1584,7 +1646,12 @@ test "a window another client destroyed" {
     stream_reader.interface = .fixed(std.mem.asBytes(&bytes));
     var write_buffer: [4]u8 = undefined;
     var writer: std.Io.Writer = .fixed(&write_buffer);
-    var c: Connection(.{ .WindowId = enum { only } }) = .{
+    const Test = Connection(.{ .WindowId = enum { only } });
+    var windows: [1]Test.Window = .{.{ .created = .{ .width = 1, .height = 1 } }};
+    var races: [1]?Test.Race = .{null};
+    var buffers: [1]Test.Buffers = .{.{}};
+    var sync_sequences: [2]u16 = undefined;
+    var c: Test = .{
         .io = undefined,
         .stream = undefined,
         .stream_reader = &stream_reader,
@@ -1606,9 +1673,10 @@ test "a window another client destroyed" {
         .shm = null,
         .present = null,
         .dri3 = null,
-        .windows = .{.{ .created = .{ .width = 1, .height = 1 } }},
-        .races = @splat(null),
-        .syncs = .{},
+        .windows = &windows,
+        .races = &races,
+        .buffers = &buffers,
+        .syncs = .{ .sequences = &sync_sequences },
         .message_sequence = 0,
     };
     var err: display.EventError = undefined;

@@ -21,6 +21,8 @@
     .paths = .{
         "build.zig",
         "build.zig.zon",
+        "include",
+        "libdisplay",
         "src",
         "examples",
         "README.md",

@@ -4,7 +4,6 @@
 const Errors = error{ Error, WriteFailed, ReadFailed, EndOfStream, Protocol };
 
 pub fn Connection(comptime config: display.Config) type {
-    const window_count = @typeInfo(config.WindowId).@"enum".field_names.len;
     return struct {
         io: std.Io,
         stream: std.Io.net.Stream,
@@ -14,7 +13,7 @@ pub fn Connection(comptime config: display.Config) type {
         id_next: u32,
         /// Room for every object the connection can have, so every deleted
         /// id is reused.
-        id_recycle_stack: [object_count]wl.object,
+        id_recycle_stack: []wl.object,
         id_recycle_count: u32,
         registry: wl.object,
         /// Set until the compositor answers the sync connect writes, then
@@ -46,11 +45,11 @@ pub fn Connection(comptime config: display.Config) type {
         /// Null if the compositor has no linux-drm-syncobj-v1, or takes no
         /// dma-bufs.
         syncobj_manager: wl.object,
-        windows: [window_count]?Window,
+        windows: []?Window,
         /// Objects the app destroyed whose ids the compositor hasn't deleted
         /// yet. A buffer among them can still be sent a release made before
         /// the destroy.
-        destroyed: [object_count]Destroyed,
+        destroyed: []Destroyed,
         destroyed_count: u32,
 
         const Self = @This();
@@ -67,12 +66,47 @@ pub fn Connection(comptime config: display.Config) type {
         /// buffers, and the forgotten feedbacks. New buffers wait for every
         /// old object's id to be deleted, so the old params and syncobj
         /// surface are gone before new ones are made.
-        const object_count = 12 + window_count *
-            (3 + 2 + 2 + 2 + 1 + 5 * display.max_window_images + display.max_forgotten_feedbacks);
+        fn objectCount(window_count: usize) usize {
+            return 12 + window_count *
+                (3 + 2 + 2 + 2 + 1 + 5 * display.max_window_images + display.max_forgotten_feedbacks);
+        }
 
-        const Destroyed = struct { object: wl.object, window: config.WindowId };
+        /// Room for the connection's per-window state, each slice
+        /// storageCount long. The app's, so it stays put when the connection
+        /// moves.
+        pub const Storage = struct {
+            windows: []?Window,
+            id_recycle_stack: []wl.object,
+            destroyed: []Destroyed,
+        };
+        pub const StorageField = std.meta.FieldEnum(Storage);
 
-        const Window = struct {
+        pub fn storageCount(window_count: usize, field: StorageField) usize {
+            return switch (field) {
+                .windows => window_count,
+                .id_recycle_stack, .destroyed => objectCount(window_count),
+            };
+        }
+
+        pub fn Arrays(comptime window_count: usize) type {
+            return struct {
+                windows: [window_count]?Window,
+                id_recycle_stack: [objectCount(window_count)]wl.object,
+                destroyed: [objectCount(window_count)]Destroyed,
+
+                pub fn storage(arrays: *@This()) Storage {
+                    return .{
+                        .windows = &arrays.windows,
+                        .id_recycle_stack = &arrays.id_recycle_stack,
+                        .destroyed = &arrays.destroyed,
+                    };
+                }
+            };
+        }
+
+        pub const Destroyed = struct { object: wl.object, window: config.WindowId };
+
+        pub const Window = struct {
             surface: wl.object,
             xdg_surface: wl.object,
             xdg_toplevel: wl.object,
@@ -120,7 +154,15 @@ pub fn Connection(comptime config: display.Config) type {
             io: std.Io,
             stream_reader: *std.Io.net.Stream.Reader,
             stream_writer: *std.Io.net.Stream.Writer,
+            storage: Storage,
         ) error{Error}!Self {
+            inline for (@typeInfo(Storage).@"struct".field_names) |name| {
+                const count = storageCount(storage.windows.len, @field(StorageField, name));
+                if (@field(storage, name).len != count) std.debug.panic(
+                    "storage for {d} windows has {d} " ++ name ++ ", not {d}",
+                    .{ storage.windows.len, @field(storage, name).len, count },
+                );
+            }
             const addr = blk: {
                 var addr_err: wl.SockaddrError = undefined;
                 break :blk wl.getSockaddr(env.*, &addr_err) catch {
@@ -141,7 +183,7 @@ pub fn Connection(comptime config: display.Config) type {
                 .stream_reader = stream_reader,
                 .stream_writer = stream_writer,
                 .id_next = @backingInt(wl.object.display) + 1,
-                .id_recycle_stack = undefined,
+                .id_recycle_stack = storage.id_recycle_stack,
                 .id_recycle_count = 0,
                 .registry = .null,
                 .sync_callback = .null,
@@ -161,10 +203,11 @@ pub fn Connection(comptime config: display.Config) type {
                 .feedback_linux_dmabuf = .null,
                 .feedback = .null,
                 .syncobj_manager = .null,
-                .windows = @splat(null),
-                .destroyed = undefined,
+                .windows = storage.windows,
+                .destroyed = storage.destroyed,
                 .destroyed_count = 0,
             };
+            @memset(c.windows, null);
             c.writeSetup(&c.stream_writer.interface) catch |e| {
                 err.* = .{ .wayland_setup = e };
                 return error.Error;
@@ -310,7 +353,7 @@ pub fn Connection(comptime config: display.Config) type {
                 wl.display.event.delete_id => {
                     const id: wl.object = @fromBackingInt(try takeU32(reader));
                     c.deleteId(id);
-                    for (&c.windows) |*maybe_window| {
+                    for (c.windows) |*maybe_window| {
                         const window = if (maybe_window.*) |*window| window else continue;
                         const slot = std.mem.indexOfScalar(wl.object, &window.forgotten, id) orelse
                             continue;
@@ -489,7 +532,7 @@ pub fn Connection(comptime config: display.Config) type {
                 },
                 else => return unexpected(err, sender, opcode),
             };
-            for (&c.windows, 0..) |*maybe_window, index| {
+            for (c.windows, 0..) |*maybe_window, index| {
                 const window = if (maybe_window.*) |*window| window else continue;
                 const id: config.WindowId = @fromBackingInt(@intCast(index));
                 if (sender == window.surface) {
@@ -687,14 +730,14 @@ pub fn Connection(comptime config: display.Config) type {
 
         pub fn writePresent(c: *Self, id: config.WindowId, index: u32) error{WriteFailed}!void {
             const window = &c.windows[@backingInt(id)].?;
-            if (!window.configured) std.debug.panic("writePresent of window {t} before its .created", .{id});
+            if (!window.configured) std.debug.panic("writePresent of window {d} before its .created", .{@backingInt(id)});
             if (index >= window.buffer_count) std.debug.panic(
-                "writePresent of buffer {d} of window {t}, which has {d}",
-                .{ index, id, window.buffer_count },
+                "writePresent of buffer {d} of window {d}, which has {d}",
+                .{ index, @backingInt(id), window.buffer_count },
             );
             if (window.syncobj_surface != .null) std.debug.panic(
-                "writePresent of window {t}, whose buffers have timelines",
-                .{id},
+                "writePresent of window {d}, whose buffers have timelines",
+                .{@backingInt(id)},
             );
             const writer = &c.stream_writer.interface;
             try wl.surface.attach(writer, window.surface, window.buffers[index], 0, 0);
@@ -915,7 +958,7 @@ pub fn Connection(comptime config: display.Config) type {
         fn deleteId(c: *Self, id: wl.object) void {
             // IdPool would drop it, and the compositor's id table would grow
             if (c.id_recycle_count == c.id_recycle_stack.len) {
-                std.debug.panic("object_count is missing an object, id {}", .{@backingInt(id)});
+                std.debug.panic("objectCount is missing an object, id {}", .{@backingInt(id)});
             }
             var pool = c.idPool();
             defer c.saveIdPool(pool);
@@ -925,7 +968,7 @@ pub fn Connection(comptime config: display.Config) type {
         fn idPool(c: *Self) wl.IdPool {
             return .{
                 .next = c.id_next,
-                .recycle_stack = &c.id_recycle_stack,
+                .recycle_stack = c.id_recycle_stack,
                 .recycle_count = c.id_recycle_count,
             };
         }
@@ -951,6 +994,7 @@ pub fn errorDialog(
     var write_buffer: [display.write_buffer_size]u8 = undefined;
     var stream_reader = display.initReader(&read_buffer);
     var stream_writer = display.initWriter(&write_buffer);
+    var arrays: DialogConnection.Arrays(1) = undefined;
     var c = blk: {
         var connect_err: display.ConnectError = undefined;
         break :blk DialogConnection.connect(
@@ -959,6 +1003,7 @@ pub fn errorDialog(
             io,
             &stream_reader,
             &stream_writer,
+            arrays.storage(),
         ) catch {
             err.* = .{ .connect = connect_err };
             return error.Error;
@@ -1180,13 +1225,14 @@ test "a feedback for a restarted renderer's frame is ignored" {
     var stream_writer: std.Io.net.Stream.Writer = undefined;
     stream_writer.interface = .fixed(&write_buffer);
     var stream_reader: std.Io.net.Stream.Reader = undefined;
+    var arrays: Test.Arrays(1) = undefined;
     var c: Test = .{
         .io = undefined,
         .stream = undefined,
         .stream_reader = &stream_reader,
         .stream_writer = &stream_writer,
         .id_next = 10,
-        .id_recycle_stack = undefined,
+        .id_recycle_stack = &arrays.id_recycle_stack,
         .id_recycle_count = 0,
         .registry = .null,
         .sync_callback = .null,
@@ -1206,10 +1252,11 @@ test "a feedback for a restarted renderer's frame is ignored" {
         .feedback_linux_dmabuf = .null,
         .feedback = .null,
         .syncobj_manager = .null,
-        .windows = @splat(null),
-        .destroyed = undefined,
+        .windows = &arrays.windows,
+        .destroyed = &arrays.destroyed,
         .destroyed_count = 0,
     };
+    @memset(c.windows, null);
     try c.writeCreateWindow(.only, .{ .width = 1, .height = 1 });
     // the killed renderer's frame's feedback, then the new renderer's
     try c.writePresentationFeedback(.only);

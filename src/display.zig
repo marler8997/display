@@ -23,20 +23,51 @@ pub fn configure(config: Config) type {
 
         pub const ConnectError = display.ConnectError;
         pub const PresentError = display.PresentError;
+
+        const window_count = @typeInfo(config.WindowId).@"enum".field_names.len;
+
+        /// Room for the connection's state for each window, for one display
+        /// server or the other: connect picks.
+        pub const Storage = union {
+            wayland: wayland.Connection(config).Arrays(window_count),
+            x11: x11.Connection(config).Arrays(window_count),
+        };
+
         /// The connection keeps pointers to stream_reader and stream_writer,
-        /// from initReader and initWriter, so they mustn't move while it's
-        /// open.
+        /// from initReader and initWriter, and into storage, so they mustn't
+        /// move while it's open.
         pub fn connect(
             err: *display.ConnectError,
             env: *const display.Environment,
             io: std.Io,
             stream_reader: *std.Io.net.Stream.Reader,
             stream_writer: *std.Io.net.Stream.Writer,
+            storage: *Storage,
         ) error{Error}!Connection {
-            return switch (env.*) {
-                .wayland => |*e| .{ .wayland = try .connect(err, e, io, stream_reader, stream_writer) },
-                .x11 => |*e| .{ .x11 = try .connect(err, e, io, stream_reader, stream_writer) },
-            };
+            switch (env.*) {
+                .wayland => |*e| {
+                    storage.* = .{ .wayland = undefined };
+                    return .{ .wayland = try .connect(
+                        err,
+                        e,
+                        io,
+                        stream_reader,
+                        stream_writer,
+                        storage.wayland.storage(),
+                    ) };
+                },
+                .x11 => |*e| {
+                    storage.* = .{ .x11 = undefined };
+                    return .{ .x11 = try .connect(
+                        err,
+                        e,
+                        io,
+                        stream_reader,
+                        stream_writer,
+                        storage.x11.storage(),
+                    ) };
+                },
+            }
         }
 
         pub const Connection = union(X11OrWayland) {

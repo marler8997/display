@@ -23,9 +23,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var write_buffer: [display.write_buffer_size]u8 = undefined;
     var stream_reader = display.initReader(&read_buffer);
     var stream_writer = display.initWriter(&write_buffer);
+    var storage: display.Storage = undefined;
     var connection = connection: {
         var err: display.ConnectError = undefined;
-        break :connection display.connect(&err, &env, io, &stream_reader, &stream_writer) catch
+        break :connection display.connect(&err, &env, io, &stream_reader, &stream_writer, &storage) catch
             errExit("{f}", .{err});
     };
     defer connection.close();
