@@ -1142,6 +1142,13 @@ pub fn Connection(comptime config: display.Config) type {
                     const event = try source.read2(.ConfigureNotify);
                     const id = try c.createdWindow(err, event.window, "ConfigureNotify") orelse
                         return null;
+                    if (event.width == 0 or event.height == 0) {
+                        err.* = .{ .x11_unexpected = .print(
+                            "ConfigureNotify of window {d} at {d}x{d}",
+                            .{ @backingInt(id), event.width, event.height },
+                        ) };
+                        return error.Error;
+                    }
                     const created = &c.windows[@backingInt(id)].created;
                     const size: display.WindowSize = .{
                         .width = event.width,
