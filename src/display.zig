@@ -2,6 +2,9 @@ const display = @This();
 
 pub const Config = struct {
     WindowId: type = enum {},
+};
+
+pub const ConnectOptions = struct {
     /// Reports the pointer's motion, buttons and wheel in the windows, as
     /// .pointer events, and gives them the arrow cursor. X11 only for now.
     pointer: bool = false,
@@ -22,6 +25,7 @@ pub fn configure(config: Config) type {
         pub const initWriter = display.initWriter;
 
         pub const ConnectError = display.ConnectError;
+        pub const ConnectOptions = display.ConnectOptions;
         pub const PresentError = display.PresentError;
 
         const window_count = @typeInfo(config.WindowId).@"enum".field_names.len;
@@ -43,6 +47,7 @@ pub fn configure(config: Config) type {
             stream_reader: *std.Io.net.Stream.Reader,
             stream_writer: *std.Io.net.Stream.Writer,
             storage: *Storage,
+            options: display.ConnectOptions,
         ) error{Error}!Connection {
             switch (env.*) {
                 .wayland => |*e| {
@@ -65,6 +70,7 @@ pub fn configure(config: Config) type {
                         stream_reader,
                         stream_writer,
                         storage.x11.storage(),
+                        options,
                     ) };
                 },
             }
@@ -163,6 +169,7 @@ pub fn configure(config: Config) type {
                 switch (c.*) {
                     .wayland => {},
                     .x11 => |*b| {
+                        if (b.setup != null) std.debug.panic("checkPresent before .ready", .{});
                         if (b.shm == null) err.* = .x11_no_shm else if (b.present == null) err.* = .x11_no_present else return;
                         return error.Error;
                     },
@@ -310,7 +317,7 @@ pub fn configure(config: Config) type {
             /// X11: the server failed a request. The connection still works,
             /// so whether it's fatal is up to the app.
             x11_error: @import("x11").servermsg.Error,
-            /// With Config.pointer: the pointer moved in the window, a button
+            /// With ConnectOptions.pointer: the pointer moved in the window, a button
             /// was pressed or released in it (or, grabbed, released outside
             /// it), or the wheel turned. In the window's device pixels.
             pointer: struct {
@@ -523,13 +530,11 @@ test {
     _ = wayland;
     _ = x11;
     // Zig compiles only what's referenced, and an app uses only part of the
-    // API: this compiles all of it, for both values of each option.
+    // API: this compiles all of it.
     std.testing.refAllDecls(@This());
-    inline for (.{ false, true }) |pointer| {
-        const configured = configure(.{ .WindowId = enum { a, b }, .pointer = pointer });
-        std.testing.refAllDecls(configured);
-        std.testing.refAllDecls(configured.Connection);
-    }
+    const configured = configure(.{ .WindowId = enum { a, b } });
+    std.testing.refAllDecls(configured);
+    std.testing.refAllDecls(configured.Connection);
 }
 
 test x11OrWayland {

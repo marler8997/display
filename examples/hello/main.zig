@@ -26,7 +26,7 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var storage: display.Storage = undefined;
     var connection = connection: {
         var err: display.ConnectError = undefined;
-        break :connection display.connect(&err, &env, io, &stream_reader, &stream_writer, &storage) catch
+        break :connection display.connect(&err, &env, io, &stream_reader, &stream_writer, &storage, .{}) catch
             errExit("{f}", .{err});
     };
     defer connection.close();

@@ -26,14 +26,9 @@ Configure the module for your app's windows:
 const display = @import("display").configure(.{ .WindowId = enum { main } });
 ```
 
-`configure` returns the types and functions for your configuration. It takes
-these options:
-
-- `WindowId`: an enum with one value per window. Your requests name windows
-  by these values, and so do the events.
-- `pointer`: whether display reports the pointer's motion, buttons, and
-  wheel as `.pointer` events. The option also gives the windows the arrow
-  cursor. X11 only.
+`configure` returns the types and functions for your configuration. Its one
+option, `WindowId`, is an enum with one value per window. Your requests name
+windows by these values, and so do the events.
 
 ## Open a window
 
@@ -50,8 +45,13 @@ The example takes the same steps as any app that uses display:
    buffers. Size the buffers with `display.read_buffer_size` and
    `display.write_buffer_size`.
 3. `connect` connects to the display server and starts the setup. It gives
-   the reader and writer their socket. The connection keeps pointers to
-   them, so they must not move while the connection is open.
+   the reader and writer their socket. It keeps the state of each window in
+   your `display.Storage`. The connection keeps pointers to the reader, the
+   writer, and the storage, so they must not move while the connection is
+   open. `connect` takes these options:
+   - `pointer`: whether display reports the pointer's motion, buttons, and
+     wheel as `.pointer` events. The option also gives the windows the arrow
+     cursor. X11 only.
 4. The loop handles events, sends requests, and waits for the socket or a
    timeout.
 5. After the `.ready` event, the example creates its window.

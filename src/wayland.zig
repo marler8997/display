@@ -60,15 +60,15 @@ pub fn Connection(comptime config: display.Config) type {
         /// twice and its feedback, the syncobj manager, then each window's
         /// surface, xdg_surface and xdg_toplevel, two feedbacks (the next
         /// frame's can be made before the last one's id is deleted), two
-        /// delete syncs (likewise), two pools, two sets of buffers and of
-        /// their timelines (the old ones until their ids are deleted), its
-        /// syncobj surface, one set of the dma-buf params that make the
-        /// buffers, and the forgotten feedbacks. New buffers wait for every
-        /// old object's id to be deleted, so the old params and syncobj
-        /// surface are gone before new ones are made.
+        /// delete syncs (likewise), the pool of its shm buffers, two sets of
+        /// buffers and of their timelines (the old ones until their ids are
+        /// deleted), its syncobj surface, one set of the dma-buf params that
+        /// make the buffers, and the forgotten feedbacks. New buffers wait for
+        /// every old object's id to be deleted, so the old pool, params and
+        /// syncobj surface are gone before new ones are made.
         fn objectCount(window_count: usize) usize {
             return 12 + window_count *
-                (3 + 2 + 2 + 2 + 1 + 5 * display.max_window_images + display.max_forgotten_feedbacks);
+                (3 + 2 + 2 + 1 + 1 + 5 * display.max_window_images + display.max_forgotten_feedbacks);
         }
 
         /// Room for the connection's per-window state, each slice
@@ -117,12 +117,6 @@ pub fn Connection(comptime config: display.Config) type {
             /// xdg_surface's configure that follows.
             next_size: display.WindowSize,
             configured: bool,
-            /// The wl_shm pool on the window's memfd, made with its first
-            /// buffers, and again when they outgrow it: libwayland-server
-            /// defers a pool's resize while the compositor references the
-            /// pool, as KWin does, and checks buffers against its old size.
-            pool: wl.object,
-            pool_size: u32,
             buffers: [display.max_window_images]wl.object,
             buffer_count: u8,
             /// Null unless the buffers came from images with timelines, then
@@ -250,6 +244,10 @@ pub fn Connection(comptime config: display.Config) type {
             size: display.WindowSize,
         ) error{WriteFailed}!void {
             if (c.compositor == .null) std.debug.panic("writeCreateWindow before .ready", .{});
+            if (c.windows[@backingInt(id)] != null) std.debug.panic(
+                "writeCreateWindow of window {d}, which is created",
+                .{@backingInt(id)},
+            );
             const writer = &c.stream_writer.interface;
             const window: Window = .{
                 .surface = c.newId(),
@@ -258,8 +256,6 @@ pub fn Connection(comptime config: display.Config) type {
                 .size = size,
                 .next_size = size,
                 .configured = false,
-                .pool = .null,
-                .pool_size = 0,
                 .buffers = undefined,
                 .buffer_count = 0,
                 .syncobj_surface = .null,
@@ -824,37 +820,32 @@ pub fn Connection(comptime config: display.Config) type {
             images: *const display.WindowImages.Shm,
         ) error{WriteFailed}!void {
             const writer = &c.stream_writer.interface;
-            if (window.pool != .null and images.size > window.pool_size) {
-                try wl.shm_pool.destroy(writer, window.pool);
-                c.addDestroyed(window.pool, id);
-                window.pool = .null;
-            }
-            if (window.pool == .null) {
-                window.pool = c.newId();
-                // the fd goes in a sendmsg of its own, after what's written
-                try writer.flush();
-                wl.shm.create_pool(
-                    c.io,
-                    c.stream,
-                    c.shm,
-                    window.pool,
-                    images.memfd,
-                    images.size,
-                ) catch |e| switch (e) {
-                    // a blocking unix socket sends a message this small whole
-                    error.WriteTruncated => unreachable,
-                    else => |write_error| {
-                        c.stream_writer.err = write_error;
-                        return error.WriteFailed;
-                    },
-                };
-                window.pool_size = images.size;
-            }
+            // a pool for each set of buffers: the memfd can be another one
+            // than last time, and libwayland-server defers a pool's resize
+            // while the compositor references the pool, as KWin does
+            const pool = c.newId();
+            // the fd goes in a sendmsg of its own, after what's written
+            try writer.flush();
+            wl.shm.create_pool(
+                c.io,
+                c.stream,
+                c.shm,
+                pool,
+                images.memfd,
+                images.size,
+            ) catch |e| switch (e) {
+                // a blocking unix socket sends a message this small whole
+                error.WriteTruncated => unreachable,
+                else => |write_error| {
+                    c.stream_writer.err = write_error;
+                    return error.WriteFailed;
+                },
+            };
             for (images.offsets, window.buffers[0..images.offsets.len]) |offset, *buffer| {
                 buffer.* = c.newId();
                 try wl.shm_pool.create_buffer(
                     writer,
-                    window.pool,
+                    pool,
                     buffer.*,
                     @intCast(offset),
                     width,
@@ -864,6 +855,9 @@ pub fn Connection(comptime config: display.Config) type {
                 );
             }
             window.buffer_count = @intCast(images.offsets.len);
+            // the buffers keep the memfd mapped
+            try wl.shm_pool.destroy(writer, pool);
+            c.addDestroyed(pool, id);
         }
 
         fn writeDmabufBuffers(

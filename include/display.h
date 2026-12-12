@@ -306,7 +306,7 @@ struct display_window_images {
 // Sets has_buffers to whether it filled buffers.  On Wayland, if the window's
 // old buffers aren't destroyed yet, it makes the new ones once they are, and
 // DISPLAY_EVENT_WINDOW_BUFFERS gives them.  The images' fds must stay open
-// until then.
+// until then, but display keeps its own copy of images.
 bool display_write_window_buffers(
     struct display *display,
     struct display_write_error *err,

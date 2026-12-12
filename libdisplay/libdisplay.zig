@@ -66,13 +66,7 @@ fn upper(comptime name: []const u8) []const u8 {
 /// it.
 const WindowId = enum(u32) { _ };
 
-const Plain = display.configure(.{ .WindowId = WindowId });
-const Pointer = display.configure(.{ .WindowId = WindowId, .pointer = true });
-
-const Connection = union(enum) {
-    plain: Plain.Connection,
-    pointer: Pointer.Connection,
-};
+const Configured = display.configure(.{ .WindowId = WindowId });
 
 const Display = struct {
     /// Without the signal handlers that std.Io.Threaded.init installs, which
@@ -86,16 +80,18 @@ const Display = struct {
     write_buffer: [display.write_buffer_size]u8,
     stream_reader: std.Io.net.Stream.Reader,
     stream_writer: std.Io.net.Stream.Writer,
-    connection: Connection,
-    /// All of the display's memory: this struct, then the connection's
-    /// storage.
+    connection: Configured.Connection,
+    /// Each window's last images from display_write_window_buffers, which the
+    /// slices it gives display point into: on Wayland, display keeps them
+    /// until the window's old buffers are gone, past the call.
+    images: []c.struct_display_window_images,
+    /// All of the display's memory: this struct, images, then the
+    /// connection's storage.
     mapping: []align(std.heap.page_size_min) u8,
 
     fn window(d: *const Display, index: u32) WindowId {
         const count = switch (d.connection) {
-            inline else => |*connection| switch (connection.*) {
-                inline else => |*backend| backend.windows.len,
-            },
+            inline else => |*backend| backend.windows.len,
         };
         if (index >= count) misuse(
             "window {d}, but the configuration has {d} windows",
@@ -159,25 +155,13 @@ pub export fn display_connect(
             return null;
         };
     };
-    const d = if (config.pointer)
-        connect(.pointer, err, &environment, config.window_count)
-    else
-        connect(.plain, err, &environment, config.window_count);
-    return @ptrCast(d);
-}
-
-fn connect(
-    comptime variant: std.meta.Tag(Connection),
-    err: *c.struct_display_connect_error,
-    environment: *const display.Environment,
-    window_count: u32,
-) ?*Display {
-    const Configured = @FieldType(Connection, @tagName(variant));
-    switch (environment.*) {
+    const window_count = config.window_count;
+    switch (environment) {
         inline else => |_, backend| {
-            const Backend = @FieldType(Configured, @tagName(backend));
+            const Backend = @FieldType(Configured.Connection, @tagName(backend));
             const fields = @typeInfo(Backend.Storage).@"struct".field_names;
             var reserver: Reserver = .{ .size = @sizeOf(Display) };
+            const images_at = reserver.reserve(c.struct_display_window_images, window_count);
             var offsets: [fields.len]usize = undefined;
             inline for (fields, &offsets) |name, *offset| offset.* = reserver.reserve(
                 @typeInfo(@FieldType(Backend.Storage, name)).pointer.child,
@@ -212,30 +196,34 @@ fn connect(
             }
             const d: *Display = @ptrCast(mapping.ptr);
             d.threaded = .init_single_threaded;
-            d.environment = environment.*;
+            d.environment = environment;
             d.ready = false;
             d.stream_reader = display.initReader(&d.read_buffer);
             d.stream_writer = display.initWriter(&d.write_buffer);
+            d.images = @as(
+                [*]c.struct_display_window_images,
+                @ptrCast(@alignCast(mapping[images_at..].ptr)),
+            )[0..window_count];
             d.mapping = mapping;
             var connect_err: display.ConnectError = undefined;
-            const connection = Backend.connect(
+            const options = switch (backend) {
+                .wayland => .{},
+                .x11 => .{display.ConnectOptions{ .pointer = config.pointer }},
+            };
+            const connection = @call(.auto, Backend.connect, .{
                 &connect_err,
                 &@field(d.environment, @tagName(backend)),
                 d.threaded.io(),
                 &d.stream_reader,
                 &d.stream_writer,
                 storage,
-            ) catch {
+            } ++ options) catch {
                 formatMessage(&err.message, "{f}", .{connect_err});
                 unmap(d);
                 return null;
             };
-            d.connection = @unionInit(
-                Connection,
-                @tagName(variant),
-                @unionInit(Configured, @tagName(backend), connection),
-            );
-            return d;
+            d.connection = @unionInit(Configured.Connection, @tagName(backend), connection);
+            return @ptrCast(d);
         },
     }
 }
@@ -261,32 +249,28 @@ fn unmap(d: *Display) void {
 
 pub export fn display_close(c_display: ?*c.struct_display) void {
     const d = fromC(c_display);
-    switch (d.connection) {
-        inline else => |*connection| connection.close(),
-    }
+    const connection = &d.connection;
+    connection.close();
     unmap(d);
 }
 
 pub export fn display_socket(c_display: ?*const c.struct_display) c_int {
-    return switch (fromConstC(c_display).connection) {
-        inline else => |*connection| connection.socket().handle,
-    };
+    return fromConstC(c_display).connection.socket().handle;
 }
 
 fn writeFailed(d: *const Display, c_err: [*c]c.struct_display_write_error) bool {
     const err = out(c.struct_display_write_error, c_err);
-    switch (d.connection) {
-        inline else => |*connection| if (connection.writeSawClose()) {
-            err.kind = c.DISPLAY_WRITE_CLOSED;
-            formatMessage(&err.message, "the display server closed the connection", .{});
-        } else {
-            err.kind = c.DISPLAY_WRITE_OTHER;
-            formatMessage(
-                &err.message,
-                "writing to the display server failed with {t}",
-                .{connection.writeError()},
-            );
-        },
+    const connection = &d.connection;
+    if (connection.writeSawClose()) {
+        err.kind = c.DISPLAY_WRITE_CLOSED;
+        formatMessage(&err.message, "the display server closed the connection", .{});
+    } else {
+        err.kind = c.DISPLAY_WRITE_OTHER;
+        formatMessage(
+            &err.message,
+            "writing to the display server failed with {t}",
+            .{connection.writeError()},
+        );
     }
     return false;
 }
@@ -296,9 +280,8 @@ pub export fn display_flush(
     c_err: [*c]c.struct_display_write_error,
 ) bool {
     const d = fromC(c_display);
-    switch (d.connection) {
-        inline else => |*connection| connection.flush() catch return writeFailed(d, c_err),
-    }
+    const connection = &d.connection;
+    connection.flush() catch return writeFailed(d, c_err);
     return true;
 }
 
@@ -307,26 +290,25 @@ pub export fn display_fill_more(
     c_err: [*c]c.struct_display_read_error,
 ) bool {
     const d = fromC(c_display);
-    switch (d.connection) {
-        inline else => |*connection| connection.fillMore() catch |e| {
-            const err = out(c.struct_display_read_error, c_err);
-            switch (e) {
-                error.EndOfStream => {
-                    err.kind = c.DISPLAY_READ_CLOSED;
-                    formatMessage(&err.message, "the display server closed the connection", .{});
-                },
-                error.ReadFailed => {
-                    err.kind = c.DISPLAY_READ_OTHER;
-                    formatMessage(
-                        &err.message,
-                        "reading from the display server failed with {t}",
-                        .{connection.streamReader().err.?},
-                    );
-                },
-            }
-            return false;
-        },
-    }
+    const connection = &d.connection;
+    connection.fillMore() catch |e| {
+        const err = out(c.struct_display_read_error, c_err);
+        switch (e) {
+            error.EndOfStream => {
+                err.kind = c.DISPLAY_READ_CLOSED;
+                formatMessage(&err.message, "the display server closed the connection", .{});
+            },
+            error.ReadFailed => {
+                err.kind = c.DISPLAY_READ_OTHER;
+                formatMessage(
+                    &err.message,
+                    "reading from the display server failed with {t}",
+                    .{connection.streamReader().err.?},
+                );
+            },
+        }
+        return false;
+    };
     return true;
 }
 
@@ -337,29 +319,37 @@ pub export fn display_handle_buffered_events(
     c_event: [*c]c.struct_display_event,
 ) bool {
     const d = fromC(c_display);
-    switch (d.connection) {
-        inline else => |*connection, variant| {
-            const Configured = switch (variant) {
-                .plain => Plain,
-                .pointer => Pointer,
-            };
-            var err: display.EventError = undefined;
-            const event = connection.handleBufferedEvents(&err) catch {
-                formatMessage(&out(c.struct_display_event_error, c_err).message, "{f}", .{&err});
-                return false;
-            } orelse {
-                out(bool, has_event).* = false;
-                return true;
-            };
-            if (event == .ready) d.ready = true;
-            eventToC(Configured.Event, &event, out(c.struct_display_event, c_event));
-            out(bool, has_event).* = true;
+    var err: display.EventError = undefined;
+    const event = while (true) {
+        const event = d.connection.handleBufferedEvents(&err) catch {
+            formatMessage(&out(c.struct_display_event_error, c_err).message, "{f}", .{&err});
+            return false;
+        } orelse {
+            out(bool, has_event).* = false;
             return true;
-        },
-    }
+        };
+        switch (event) {
+            // a C app sends no requests on display's connection
+            .x11_reply => |reply| {
+                formatMessage(
+                    &out(c.struct_display_event_error, c_err).message,
+                    "the X server sent a reply to request {d}, which wasn't sent",
+                    .{reply.sequence},
+                );
+                return false;
+            },
+            // another client's present into the window
+            .x11_pixmap_idle => continue,
+            else => break event,
+        }
+    };
+    if (event == .ready) d.ready = true;
+    eventToC(&event, out(c.struct_display_event, c_event));
+    out(bool, has_event).* = true;
+    return true;
 }
 
-fn eventToC(comptime Event: type, event: *const Event, result: *c.struct_display_event) void {
+fn eventToC(event: *const Configured.Event, result: *c.struct_display_event) void {
     switch (event.*) {
         .dmabuf_modifier => |modifier| {
             result.kind = c.DISPLAY_EVENT_DMABUF_MODIFIER;
@@ -441,7 +431,6 @@ fn eventToC(comptime Event: type, event: *const Event, result: *c.struct_display
                 },
             };
         },
-        // a C app sends no X11 requests or presents of its own
         .x11_reply, .x11_pixmap_idle => unreachable,
     }
 }
@@ -467,12 +456,11 @@ pub export fn display_write_create_window(
 ) bool {
     const d = fromC(c_display);
     const id = d.window(window);
-    switch (d.connection) {
-        inline else => |*connection| connection.writeCreateWindow(id, .{
-            .width = width,
-            .height = height,
-        }) catch return writeFailed(d, c_err),
-    }
+    const connection = &d.connection;
+    connection.writeCreateWindow(id, .{
+        .width = width,
+        .height = height,
+    }) catch return writeFailed(d, c_err);
     return true;
 }
 
@@ -483,10 +471,9 @@ pub export fn display_write_show_window(
 ) bool {
     const d = fromC(c_display);
     const id = d.window(window);
-    switch (d.connection) {
-        inline else => |*connection| connection.writeShowWindow(id) catch
-            return writeFailed(d, c_err),
-    }
+    const connection = &d.connection;
+    connection.writeShowWindow(id) catch
+        return writeFailed(d, c_err);
     return true;
 }
 
@@ -499,10 +486,9 @@ pub export fn display_write_set_title(
     const d = fromC(c_display);
     const id = d.window(window);
     const title_z = @as(?[*:0]const u8, title) orelse misuse("a NULL title", .{});
-    switch (d.connection) {
-        inline else => |*connection| connection.writeSetTitle(id, std.mem.span(title_z)) catch
-            return writeFailed(d, c_err),
-    }
+    const connection = &d.connection;
+    connection.writeSetTitle(id, std.mem.span(title_z)) catch
+        return writeFailed(d, c_err);
     return true;
 }
 
@@ -512,12 +498,11 @@ pub export fn display_check_present(
 ) bool {
     const d = fromConstC(c_display);
     var err: display.PresentError = undefined;
-    switch (d.connection) {
-        inline else => |*connection| connection.checkPresent(&err) catch {
-            formatMessage(&out(c.struct_display_present_error, c_err).message, "{f}", .{err});
-            return false;
-        },
-    }
+    const connection = &d.connection;
+    connection.checkPresent(&err) catch {
+        formatMessage(&out(c.struct_display_present_error, c_err).message, "{f}", .{err});
+        return false;
+    };
     return true;
 }
 
@@ -531,7 +516,8 @@ pub export fn display_write_window_buffers(
 ) bool {
     const d = fromC(c_display);
     const id = d.window(window);
-    const images = in(c.struct_display_window_images, c_images);
+    const images = &d.images[window];
+    images.* = in(c.struct_display_window_images, c_images).*;
     if (images.count == 0 or images.count > display.max_window_images) misuse(
         "window images with a count of {d}",
         .{images.count},
@@ -561,13 +547,12 @@ pub export fn display_write_window_buffers(
             else => misuse("window images with memory {d}", .{images.memory}),
         },
     };
-    switch (d.connection) {
-        inline else => |*connection| {
-            const buffers = connection.writeWindowBuffers(id, window_images) catch
-                return writeFailed(d, c_err);
-            out(bool, has_buffers).* = buffers != null;
-            if (buffers) |*new| buffersToC(new, out(c.struct_display_window_buffers, c_buffers));
-        },
+    const connection = &d.connection;
+    {
+        const buffers = connection.writeWindowBuffers(id, window_images) catch
+            return writeFailed(d, c_err);
+        out(bool, has_buffers).* = buffers != null;
+        if (buffers) |*new| buffersToC(new, out(c.struct_display_window_buffers, c_buffers));
     }
     return true;
 }
@@ -579,10 +564,9 @@ pub export fn display_write_presentation_feedback(
 ) bool {
     const d = fromC(c_display);
     const id = d.window(window);
-    switch (d.connection) {
-        inline else => |*connection| connection.writePresentationFeedback(id) catch
-            return writeFailed(d, c_err),
-    }
+    const connection = &d.connection;
+    connection.writePresentationFeedback(id) catch
+        return writeFailed(d, c_err);
     return true;
 }
 
@@ -594,21 +578,19 @@ pub export fn display_write_present(
 ) bool {
     const d = fromC(c_display);
     const id = d.window(window);
-    switch (d.connection) {
-        inline else => |*connection| connection.writePresent(id, index) catch
-            return writeFailed(d, c_err),
-    }
+    const connection = &d.connection;
+    connection.writePresent(id, index) catch
+        return writeFailed(d, c_err);
     return true;
 }
 
 pub export fn display_forget_renderer(c_display: ?*c.struct_display, window: u32) bool {
     const d = fromC(c_display);
     const id = d.window(window);
-    switch (d.connection) {
-        inline else => |*connection| connection.forgetRenderer(id) catch |e| switch (e) {
-            error.ForgottenFeedbacksFull => return false,
-        },
-    }
+    const connection = &d.connection;
+    connection.forgetRenderer(id) catch |e| switch (e) {
+        error.ForgottenFeedbacksFull => return false,
+    };
     return true;
 }
 
@@ -617,25 +599,24 @@ pub export fn display_x11(
     c_x11: [*c]c.struct_display_x11,
 ) bool {
     const d = fromConstC(c_display);
-    switch (d.connection) {
-        inline else => |*connection| switch (connection.*) {
-            .wayland => return false,
-            .x11 => |*x11| {
-                if (!d.ready) misuse("display_x11 before DISPLAY_EVENT_READY", .{});
-                out(c.struct_display_x11, c_x11).* = .{
-                    .depth = x11.depth,
-                    .root = @backingInt(x11.root),
-                    .has_shm = x11.shm != null,
-                    .shm_opcode = if (x11.shm) |shm| shm.opcode_base else 0,
-                    .shm_event_base = if (x11.shm) |shm| shm.event_base else 0,
-                    .has_present = x11.present != null,
-                    .present_opcode = if (x11.present) |present| present.opcode_base else 0,
-                    .has_dri3 = x11.dri3 != null,
-                    .dri3_opcode = if (x11.dri3) |dri3| dri3.extension.opcode_base else 0,
-                    .dri3_modifiers = if (x11.dri3) |dri3| dri3.modifiers else false,
-                };
-                return true;
-            },
+    const connection = &d.connection;
+    switch (connection.*) {
+        .wayland => return false,
+        .x11 => |*x11| {
+            if (!d.ready) misuse("display_x11 before DISPLAY_EVENT_READY", .{});
+            out(c.struct_display_x11, c_x11).* = .{
+                .depth = x11.depth,
+                .root = @backingInt(x11.root),
+                .has_shm = x11.shm != null,
+                .shm_opcode = if (x11.shm) |shm| shm.opcode_base else 0,
+                .shm_event_base = if (x11.shm) |shm| shm.event_base else 0,
+                .has_present = x11.present != null,
+                .present_opcode = if (x11.present) |present| present.opcode_base else 0,
+                .has_dri3 = x11.dri3 != null,
+                .dri3_opcode = if (x11.dri3) |dri3| dri3.extension.opcode_base else 0,
+                .dri3_modifiers = if (x11.dri3) |dri3| dri3.modifiers else false,
+            };
+            return true;
         },
     }
 }
@@ -646,27 +627,26 @@ pub export fn display_connect_renderer(
     c_renderer: [*c]c.struct_display_renderer,
 ) bool {
     const d = fromC(c_display);
-    switch (d.connection) {
-        inline else => |*connection| switch (connection.*) {
-            .wayland => misuse("display_connect_renderer on Wayland", .{}),
-            .x11 => |*x11| {
-                var err: display.ConnectError = undefined;
-                const renderer = x11.connectRenderer(&err, &d.environment.x11) catch {
-                    formatMessage(
-                        &out(c.struct_display_connect_error, c_err).message,
-                        "{f}",
-                        .{err},
-                    );
-                    return false;
-                };
-                out(c.struct_display_renderer, c_renderer).* = .{
-                    .socket = renderer.socket,
-                    .resource_id_base = renderer.resource_id_base,
-                    .resource_id_mask = renderer.resource_id_mask,
-                    .present_serial_base = renderer.present_serial_base,
-                };
-                return true;
-            },
+    const connection = &d.connection;
+    switch (connection.*) {
+        .wayland => misuse("display_connect_renderer on Wayland", .{}),
+        .x11 => |*x11| {
+            var err: display.ConnectError = undefined;
+            const renderer = x11.connectRenderer(&err, &d.environment.x11) catch {
+                formatMessage(
+                    &out(c.struct_display_connect_error, c_err).message,
+                    "{f}",
+                    .{err},
+                );
+                return false;
+            };
+            out(c.struct_display_renderer, c_renderer).* = .{
+                .socket = renderer.socket,
+                .resource_id_base = renderer.resource_id_base,
+                .resource_id_mask = renderer.resource_id_mask,
+                .present_serial_base = renderer.present_serial_base,
+            };
+            return true;
         },
     }
 }

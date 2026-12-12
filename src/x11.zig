@@ -239,6 +239,7 @@ pub fn Connection(comptime config: display.Config) type {
         stream_reader: *std.Io.net.Stream.Reader,
         stream_writer: *std.Io.net.Stream.Writer,
         sink: x11.RequestSink,
+        pointer: bool,
         /// Window i is id i.
         ids: x11.IdRange,
         root: x11.Window,
@@ -374,7 +375,7 @@ pub fn Connection(comptime config: display.Config) type {
         /// readSetup checks the X server gave this many ids, so each fits
         /// its range.
         fn libraryIds(c: *const Self) usize {
-            return c.gcIdIndex() + 1 + 2 * @as(usize, @intFromBool(config.pointer));
+            return c.gcIdIndex() + 1 + 2 * @as(usize, @intFromBool(c.pointer));
         }
 
         fn gcIdIndex(c: *const Self) usize {
@@ -451,6 +452,7 @@ pub fn Connection(comptime config: display.Config) type {
             stream_reader: *std.Io.net.Stream.Reader,
             stream_writer: *std.Io.net.Stream.Writer,
             storage: Storage,
+            options: display.ConnectOptions,
         ) error{Error}!Self {
             inline for (@typeInfo(Storage).@"struct".field_names) |name| {
                 const count = storageCount(storage.windows.len, @field(StorageField, name));
@@ -477,6 +479,7 @@ pub fn Connection(comptime config: display.Config) type {
                 .stream_reader = stream_reader,
                 .stream_writer = stream_writer,
                 .sink = .{ .writer = &stream_writer.interface },
+                .pointer = options.pointer,
                 .ids = undefined,
                 .root = undefined,
                 .visual = undefined,
@@ -594,7 +597,7 @@ pub fn Connection(comptime config: display.Config) type {
                 .name = .initComptime("UTF8_STRING"),
             });
             sequences.set(.utf8_string, c.sink.sequence);
-            if (config.pointer) {
+            if (c.pointer) {
                 // the arrow: without a cursor of its own, a window shows the
                 // root window's, which some servers (MobaXterm) draw with its
                 // hotspot away from where it appears to point
@@ -828,11 +831,11 @@ pub fn Connection(comptime config: display.Config) type {
                 .event_mask = .{
                     .StructureNotify = 1,
                     .PropertyChange = 1,
-                    .ButtonPress = @intFromBool(config.pointer),
-                    .ButtonRelease = @intFromBool(config.pointer),
-                    .PointerMotion = @intFromBool(config.pointer),
+                    .ButtonPress = @intFromBool(c.pointer),
+                    .ButtonRelease = @intFromBool(c.pointer),
+                    .PointerMotion = @intFromBool(c.pointer),
                 },
-                .cursor = if (config.pointer) c.cursorId() else .none,
+                .cursor = if (c.pointer) c.cursorId() else .none,
             });
             // the server sends it for every present into the window, so
             // the renderer's presents come back as .shown
@@ -1225,7 +1228,7 @@ pub fn Connection(comptime config: display.Config) type {
                     return error.Error;
                 },
                 .ButtonPress, .ButtonRelease => {
-                    if (!config.pointer) return c.ignore(source);
+                    if (!c.pointer) return c.ignore(source);
                     const event: ButtonEvent = if (kind == .ButtonPress)
                         .init(x11.servermsg.ButtonPress, try source.read2(.ButtonPress))
                     else
@@ -1250,7 +1253,7 @@ pub fn Connection(comptime config: display.Config) type {
                     } };
                 },
                 .MotionNotify => {
-                    if (!config.pointer) return c.ignore(source);
+                    if (!c.pointer) return c.ignore(source);
                     const event = try source.read2(.MotionNotify);
                     const id = try c.createdWindow(err, event.event, "MotionNotify") orelse return null;
                     return .{ .pointer = .{
@@ -1406,6 +1409,7 @@ pub fn errorDialog(
             &stream_reader,
             &stream_writer,
             arrays.storage(),
+            .{ .pointer = false },
         ) catch {
             err.* = .{ .connect = connect_err };
             return error.Error;
@@ -1593,6 +1597,7 @@ test "a CompleteNotify for a restarted renderer's presents is ignored" {
         .stream_reader = &stream_reader,
         .stream_writer = undefined,
         .sink = undefined,
+        .pointer = false,
         .ids = ids,
         .root = undefined,
         .visual = undefined,
@@ -1657,6 +1662,7 @@ test "a window another client destroyed" {
         .stream_reader = &stream_reader,
         .stream_writer = undefined,
         .sink = .{ .writer = &writer, .sequence = 2 },
+        .pointer = false,
         .ids = ids,
         .root = undefined,
         .visual = undefined,
