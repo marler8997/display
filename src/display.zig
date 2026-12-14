@@ -181,7 +181,10 @@ pub fn configure(config: Config) type {
             /// the new buffers. On Wayland, if
             /// the ids of the window's last old buffers aren't deleted yet,
             /// it returns null and does that once they are, with the images
-            /// from its last call, reported by a .window_buffers event.
+            /// from its last call, reported by a .window_buffers event. For
+            /// dma-buf images it always returns null: the compositor makes
+            /// their buffers, reported by a .window_buffers event, or fails
+            /// to, reported by a .window_buffers_refused event.
             /// Either way it sends their requests before it gives their ids,
             /// which a renderer can use at once. X11 takes shm images only,
             /// with a stride of 4 bytes per pixel. Call it only with no
@@ -307,6 +310,11 @@ pub fn configure(config: Config) type {
             buffer_released: struct { window: config.WindowId, index: u32 },
             /// Wayland: the buffers writeWindowBuffers made later.
             window_buffers: struct { window: config.WindowId, buffers: display.WindowBuffers },
+            /// Wayland: the compositor failed to make buffers of the dma-buf
+            /// images writeWindowBuffers took, though it advertised their
+            /// modifiers. The window has no buffers until a writeWindowBuffers
+            /// of other images, such as shm ones.
+            window_buffers_refused: config.WindowId,
             /// The user asked to close the window.
             close: config.WindowId,
             /// X11: another client destroyed the window, maybe before its

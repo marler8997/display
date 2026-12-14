@@ -93,6 +93,7 @@ the server never gets your requests.
 | `.close` | The user asked to close the window. |
 | `.pointer` | With the `pointer` option, the pointer moved, a button changed, or the wheel turned. X11 only. |
 | `.window_buffers` | Wayland only. The buffers that `writeWindowBuffers` deferred now exist. |
+| `.window_buffers_refused` | Wayland only. The compositor failed the buffers of the dma-buf images that `writeWindowBuffers` took. The window has no buffers until your app calls `writeWindowBuffers` with other images, such as memfd ones. |
 | `.dmabuf_modifier`, `.dmabuf_main_device` | Wayland only, before `.ready`. They describe the dma-bufs the compositor takes. |
 | `.explicit_sync` | Wayland only, before `.ready`. The compositor takes a DRM timeline with each dma-buf image, for explicit sync. |
 | `.destroyed` | X11 only. Another client destroyed the window. |
@@ -119,6 +120,9 @@ Your app presents frames from images in a memfd, on both protocols:
 
 On Wayland, `writeWindowBuffers` returns null when the old buffers aren't
 destroyed yet. The new buffers come later, with a `.window_buffers` event.
+For dma-buf images, it always returns null, because the compositor makes
+their buffers. Then either `.window_buffers` or `.window_buffers_refused`
+comes.
 On Wayland, the compositor maps the memfd. So that the compositor never
 reads past its end, grow the memfd and never shrink it.
 

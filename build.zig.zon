@@ -14,8 +14,8 @@
             .hash = "x11-0.0.0-yWuw5snFDgAfC5JzOldkVhVG3NRhtZV9lEa6g0ACXNKf",
         },
         .wayland = .{
-            .url = "git+https://github.com/marler8997/wayland-zig#97e7ea8cc207b812ac21938f6771f49aa17eaa70",
-            .hash = "wayland-0.0.0-nl2ruXuaAQBQGRj0XtK5Oot-yP_YMVMI2M79MVc4NZLm",
+            .url = "git+https://github.com/marler8997/wayland-zig#2fbb63d00dc958a41a9fb4685f98c733ec6ee351",
+            .hash = "wayland-0.0.0-nl2rubiaAQDO0V1KjmvbaWtp11ZQO-BEdyaEkBtS-lar",
         },
     },
     .paths = .{

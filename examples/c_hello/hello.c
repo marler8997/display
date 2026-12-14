@@ -180,6 +180,8 @@ int main(void)
                 return 0;
             case DISPLAY_EVENT_X11_ERROR:
                 die("X11 error: %s", event.x11_error.message);
+            case DISPLAY_EVENT_WINDOW_BUFFERS_REFUSED:
+                die("a dma-buf refusal for a window of memfd images");
             case DISPLAY_EVENT_DMABUF_MODIFIER:
             case DISPLAY_EVENT_DMABUF_MAIN_DEVICE:
             case DISPLAY_EVENT_EXPLICIT_SYNC:

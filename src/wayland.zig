@@ -60,15 +60,16 @@ pub fn Connection(comptime config: display.Config) type {
         /// twice and its feedback, the syncobj manager, then each window's
         /// surface, xdg_surface and xdg_toplevel, two feedbacks (the next
         /// frame's can be made before the last one's id is deleted), two
-        /// delete syncs (likewise), the pool of its shm buffers, two sets of
-        /// buffers and of their timelines (the old ones until their ids are
-        /// deleted), its syncobj surface, one set of the dma-buf params that
-        /// make the buffers, and the forgotten feedbacks. New buffers wait for
-        /// every old object's id to be deleted, so the old pool, params and
-        /// syncobj surface are gone before new ones are made.
+        /// delete syncs (likewise), its stale sync, the pool of its shm
+        /// buffers, two sets of buffers and of their timelines (the old ones
+        /// until their ids are deleted), its syncobj surface, one set of the
+        /// dma-buf params that make the buffers, and the forgotten feedbacks.
+        /// New buffers wait for every old object's id to be deleted, so the
+        /// old pool, params and syncobj surface are gone before new ones are
+        /// made.
         fn objectCount(window_count: usize) usize {
             return 12 + window_count *
-                (3 + 2 + 2 + 1 + 1 + 5 * display.max_window_images + display.max_forgotten_feedbacks);
+                (3 + 2 + 2 + 1 + 1 + 1 + 5 * display.max_window_images + display.max_forgotten_feedbacks);
         }
 
         /// Room for the connection's per-window state, each slice
@@ -117,8 +118,22 @@ pub fn Connection(comptime config: display.Config) type {
             /// xdg_surface's configure that follows.
             next_size: display.WindowSize,
             configured: bool,
+            /// The window's buffers. A dma-buf image's is the compositor's own
+            /// id, .null until it makes the buffer, and for good if it fails.
             buffers: [display.max_window_images]wl.object,
             buffer_count: u8,
+            /// Each dma-buf image's params, until the compositor answers them
+            /// with its buffer or a failure, .null after. Until every one is
+            /// answered, new images wait in replacement.
+            params: [display.max_window_images]wl.object,
+            /// Whether the renderer gets the answered buffers, in a
+            /// .window_buffers or .window_buffers_refused, which
+            /// forgetRenderer cancels.
+            give_buffers: bool,
+            /// The compositor's ids of dma-buf buffers the window destroyed,
+            /// whose events can come until stale_sync's done.
+            stale_buffers: [display.max_window_images]wl.object,
+            stale_sync: wl.object,
             /// Null unless the buffers came from images with timelines, then
             /// the surface's wp_linux_drm_syncobj_surface_v1, with each
             /// buffer's timeline in timelines.
@@ -258,6 +273,10 @@ pub fn Connection(comptime config: display.Config) type {
                 .configured = false,
                 .buffers = undefined,
                 .buffer_count = 0,
+                .params = @splat(.null),
+                .give_buffers = false,
+                .stale_buffers = @splat(.null),
+                .stale_sync = .null,
                 .syncobj_surface = .null,
                 .timelines = undefined,
                 .buffer_size = undefined,
@@ -365,11 +384,8 @@ pub fn Connection(comptime config: display.Config) type {
                     if (window.deleting != 0) return null;
                     const images = window.replacement orelse return null;
                     window.replacement = null;
-                    try c.replaceBuffers(window_id, &images);
-                    return .{ .window_buffers = .{
-                        .window = window_id,
-                        .buffers = windowBuffers(window),
-                    } };
+                    const buffers = try c.makeBuffers(window_id, &images) orelse return null;
+                    return .{ .window_buffers = .{ .window = window_id, .buffers = buffers } };
                 },
                 else => return unexpected(err, sender, opcode),
             };
@@ -577,6 +593,30 @@ pub fn Connection(comptime config: display.Config) type {
                     },
                     else => return unexpected(err, sender, opcode),
                 };
+                if (sender == window.stale_sync) {
+                    _ = try takeU32(reader);
+                    window.stale_sync = .null;
+                    window.stale_buffers = @splat(.null);
+                    return null;
+                }
+                if (std.mem.indexOfScalar(wl.object, &window.stale_buffers, sender) != null) {
+                    // a release, sent before the compositor took the destroy
+                    try reader.discardAll(size -| 8);
+                    return null;
+                }
+                if (std.mem.indexOfScalar(wl.object, &window.params, sender)) |image| {
+                    switch (opcode) {
+                        wl.linux_buffer_params.event.created => {
+                            window.buffers[image] = @fromBackingInt(try takeU32(reader));
+                        },
+                        wl.linux_buffer_params.event.failed => {},
+                        else => return unexpected(err, sender, opcode),
+                    }
+                    try wl.linux_buffer_params.destroy(writer, sender);
+                    c.addDestroyed(sender, id);
+                    window.params[image] = .null;
+                    return c.paramsAnswered(id, window);
+                }
                 for (window.buffers[0..window.buffer_count], 0..) |buffer, buffer_index| {
                     if (sender != buffer) continue;
                     // the renderer's buffer indices are the replacement's
@@ -672,16 +712,64 @@ pub fn Connection(comptime config: display.Config) type {
         ) error{WriteFailed}!?display.WindowBuffers {
             c.checkImages(&images);
             const window = &c.windows[@backingInt(id)].?;
-            if (window.deleting != 0) {
+            if (window.deleting != 0 or paramsPending(window)) {
                 window.replacement = images;
-                if (window.delete_sync == .null) {
+                // with params pending, the sync comes once they're answered
+                if (window.deleting != 0 and window.delete_sync == .null) {
                     window.delete_sync = c.newId();
                     try wl.display.sync(&c.stream_writer.interface, .display, window.delete_sync);
                 }
                 return null;
             }
-            try c.replaceBuffers(id, &images);
+            return c.makeBuffers(id, &images);
+        }
+
+        /// The new buffers, or null if they're dma-bufs, which come once the
+        /// compositor answers their params.
+        fn makeBuffers(
+            c: *Self,
+            id: config.WindowId,
+            images: *const display.WindowImages,
+        ) error{WriteFailed}!?display.WindowBuffers {
+            try c.replaceBuffers(id, images);
+            const window = &c.windows[@backingInt(id)].?;
+            if (paramsPending(window)) {
+                window.give_buffers = true;
+                return null;
+            }
             return windowBuffers(window);
+        }
+
+        fn paramsPending(window: *const Window) bool {
+            for (window.params) |params| if (params != .null) return true;
+            return false;
+        }
+
+        /// Once every params of the window is answered: its buffers, or that
+        /// the compositor failed some.
+        fn paramsAnswered(
+            c: *Self,
+            id: config.WindowId,
+            window: *Window,
+        ) error{WriteFailed}!?display.configure(config).Event {
+            if (paramsPending(window)) return null;
+            // newer images, made once the params' ids are deleted
+            if (window.replacement != null) {
+                if (window.delete_sync == .null) {
+                    window.delete_sync = c.newId();
+                    const writer = &c.stream_writer.interface;
+                    try wl.display.sync(writer, .display, window.delete_sync);
+                    try writer.flush();
+                }
+                return null;
+            }
+            if (!window.give_buffers) return null;
+            window.give_buffers = false;
+            const buffers = window.buffers[0..window.buffer_count];
+            if (std.mem.indexOfScalar(wl.object, buffers, .null) != null) {
+                return .{ .window_buffers_refused = id };
+            }
+            return .{ .window_buffers = .{ .window = id, .buffers = windowBuffers(window) } };
         }
 
         /// Here rather than where the images are used, which can be after
@@ -747,6 +835,7 @@ pub fn Connection(comptime config: display.Config) type {
         ) error{ForgottenFeedbacksFull}!void {
             const window = &c.windows[@backingInt(id)].?;
             window.replacement = null;
+            window.give_buffers = false;
             if (window.feedback == .null) return;
             const slot = std.mem.indexOfScalar(wl.object, &window.forgotten, .null) orelse
                 return error.ForgottenFeedbacksFull;
@@ -761,9 +850,28 @@ pub fn Connection(comptime config: display.Config) type {
         ) error{WriteFailed}!void {
             const window = &c.windows[@backingInt(id)].?;
             const writer = &c.stream_writer.interface;
+            var stale_count: usize = 0;
             for (window.buffers[0..window.buffer_count]) |buffer| {
+                // a dma-buf image the compositor failed
+                if (buffer == .null) continue;
                 try wl.buffer.destroy(writer, buffer);
-                c.addDestroyed(buffer, id);
+                // a dma-buf buffer's id is the compositor's, which sends no
+                // delete_id for it, and can make a new buffer with it
+                if (@backingInt(buffer) < server_id_start) {
+                    c.addDestroyed(buffer, id);
+                } else {
+                    window.stale_buffers[stale_count] = buffer;
+                    stale_count += 1;
+                }
+            }
+            if (stale_count != 0) {
+                // new buffers wait for the params' answers, which come after
+                if (window.stale_sync != .null) std.debug.panic(
+                    "window {d} destroyed dma-buf buffers before its last ones' sync",
+                    .{@backingInt(id)},
+                );
+                window.stale_sync = c.newId();
+                try wl.display.sync(writer, .display, window.stale_sync);
             }
             if (window.syncobj_surface != .null) {
                 for (window.timelines[0..window.buffer_count]) |timeline| {
@@ -786,7 +894,6 @@ pub fn Connection(comptime config: display.Config) type {
             switch (images.memory) {
                 .shm => |*shm| try c.writeShmBuffers(id, window, images.width, images.height, shm),
                 .dmabuf => |*dmabuf| try c.writeDmabufBuffers(
-                    id,
                     window,
                     images.width,
                     images.height,
@@ -862,7 +969,6 @@ pub fn Connection(comptime config: display.Config) type {
 
         fn writeDmabufBuffers(
             c: *Self,
-            id: config.WindowId,
             window: *Window,
             width: u16,
             height: u16,
@@ -875,7 +981,8 @@ pub fn Connection(comptime config: display.Config) type {
                 images.offsets,
                 images.strides,
                 window.buffers[0..images.fds.len],
-            ) |fd, modifier, offset, stride, *buffer| {
+                window.params[0..images.fds.len],
+            ) |fd, modifier, offset, stride, *buffer, *params_slot| {
                 const params = c.newId();
                 try wl.linux_dmabuf.create_params(writer, c.linux_dmabuf, params);
                 // the fd goes in a sendmsg of its own, after what's written
@@ -898,18 +1005,19 @@ pub fn Connection(comptime config: display.Config) type {
                         return error.WriteFailed;
                     },
                 };
-                buffer.* = c.newId();
-                try wl.linux_buffer_params.create_immed(
+                // not create_immed, whose failure is a protocol error: a
+                // compositor can fail an import of a modifier it advertised,
+                // as KWin's QPainter compositing does with NVIDIA's tiled ones
+                try wl.linux_buffer_params.create(
                     writer,
                     params,
-                    buffer.*,
                     width,
                     height,
                     drm_format_xrgb8888,
                     0,
                 );
-                try wl.linux_buffer_params.destroy(writer, params);
-                c.addDestroyed(params, id);
+                buffer.* = .null;
+                params_slot.* = params;
             }
             window.buffer_count = @intCast(images.fds.len);
             if (images.timelines.len == 0) return;
@@ -1208,6 +1316,8 @@ fn takeArray(reader: *std.Io.Reader) error{ ReadFailed, EndOfStream }![]const u8
 
 /// DRM's fourcc for XRGB8888, which wl_shm numbers 1 instead.
 const drm_format_xrgb8888 = 0x34325258;
+/// libwayland's first id for objects the compositor makes.
+const server_id_start = 0xff000000;
 
 /// Keeps the error dialog's own problems apart from the error it reports.
 const dialog_log = std.log.scoped(.error_dialog);

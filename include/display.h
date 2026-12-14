@@ -129,6 +129,11 @@ enum display_event_kind {
     // Wayland: the buffers that display_write_window_buffers deferred now
     // exist.
     DISPLAY_EVENT_WINDOW_BUFFERS,
+    // Wayland: the compositor failed to make buffers of the dma-buf images
+    // that display_write_window_buffers took, though it advertised their
+    // modifiers.  The window has no buffers until a
+    // display_write_window_buffers of other images, such as shm ones.
+    DISPLAY_EVENT_WINDOW_BUFFERS_REFUSED,
     // The user asked to close the window.
     DISPLAY_EVENT_CLOSE,
     // X11: another client destroyed the window.  Nothing more comes for it,
@@ -198,6 +203,7 @@ struct display_event {
             uint32_t window;
             struct display_window_buffers buffers;
         } window_buffers;
+        uint32_t window_buffers_refused;
         uint32_t close;
         uint32_t destroyed;
         struct {
