@@ -74,8 +74,6 @@ const Display = struct {
     threaded: std.Io.Threaded,
     /// Points into the app's envp.
     environment: display.Environment,
-    /// Whether .ready came, which display_x11 needs.
-    ready: bool,
     read_buffer: [display.read_buffer_size]u8,
     write_buffer: [display.write_buffer_size]u8,
     stream_reader: std.Io.net.Stream.Reader,
@@ -197,7 +195,6 @@ pub export fn display_connect(
             const d: *Display = @ptrCast(mapping.ptr);
             d.threaded = .init_single_threaded;
             d.environment = environment;
-            d.ready = false;
             d.stream_reader = display.initReader(&d.read_buffer);
             d.stream_writer = display.initWriter(&d.write_buffer);
             d.images = @as(
@@ -343,7 +340,6 @@ pub export fn display_handle_buffered_events(
             else => break event,
         }
     };
-    if (event == .ready) d.ready = true;
     eventToC(&event, out(c.struct_display_event, c_event));
     out(bool, has_event).* = true;
     return true;
@@ -607,7 +603,7 @@ pub export fn display_x11(
     switch (connection.*) {
         .wayland => return false,
         .x11 => |*x11| {
-            if (!d.ready) misuse("display_x11 before DISPLAY_EVENT_READY", .{});
+            if (x11.setup != null) misuse("display_x11 before DISPLAY_EVENT_READY", .{});
             out(c.struct_display_x11, c_x11).* = .{
                 .depth = x11.depth,
                 .root = @backingInt(x11.root),
