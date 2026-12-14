@@ -6,12 +6,6 @@
 comptime {
     checkExports();
     checkKinds(std.meta.Tag(display.PointerAction), "DISPLAY_POINTER_");
-    checkSame(c.DISPLAY_MAX_WINDOW_IMAGES, display.max_window_images, "DISPLAY_MAX_WINDOW_IMAGES");
-    checkSame(
-        c.DISPLAY_MAX_FORGOTTEN_FEEDBACKS,
-        display.max_forgotten_feedbacks,
-        "DISPLAY_MAX_FORGOTTEN_FEEDBACKS",
-    );
     for (@typeInfo(display.Buttons).@"struct".field_names, 0..) |name, bit| {
         checkSame(@field(c, "DISPLAY_BUTTON_" ++ upper(name)), 1 << bit, "DISPLAY_BUTTON_" ++ upper(name));
     }
@@ -79,12 +73,8 @@ const Display = struct {
     stream_reader: std.Io.net.Stream.Reader,
     stream_writer: std.Io.net.Stream.Writer,
     connection: Configured.Connection,
-    /// Each window's last images from display_write_window_buffers, which the
-    /// slices it gives display point into: on Wayland, display keeps them
-    /// until the window's old buffers are gone, past the call.
-    images: []c.struct_display_window_images,
-    /// All of the display's memory: this struct, images, then the
-    /// connection's storage.
+    /// All of the display's memory: this struct, then the connection's
+    /// storage.
     mapping: []align(std.heap.page_size_min) u8,
 
     fn window(d: *const Display, index: u32) WindowId {
@@ -154,16 +144,28 @@ pub export fn display_connect(
         };
     };
     const window_count = config.window_count;
+    if (config.max_window_images == 0 or config.max_window_images > std.math.maxInt(u8)) misuse(
+        "max_window_images {d}, which must be from 1 to 255",
+        .{config.max_window_images},
+    );
+    if (config.max_forgotten_feedbacks > std.math.maxInt(u8)) misuse(
+        "max_forgotten_feedbacks {d}, which must be at most 255",
+        .{config.max_forgotten_feedbacks},
+    );
+    const counts: display.Counts = .{
+        .windows = window_count,
+        .max_window_images = @intCast(config.max_window_images),
+        .max_forgotten_feedbacks = @intCast(config.max_forgotten_feedbacks),
+    };
     switch (environment) {
         inline else => |_, backend| {
             const Backend = @FieldType(Configured.Connection, @tagName(backend));
             const fields = @typeInfo(Backend.Storage).@"struct".field_names;
             var reserver: Reserver = .{ .size = @sizeOf(Display) };
-            const images_at = reserver.reserve(c.struct_display_window_images, window_count);
             var offsets: [fields.len]usize = undefined;
             inline for (fields, &offsets) |name, *offset| offset.* = reserver.reserve(
                 @typeInfo(@FieldType(Backend.Storage, name)).pointer.child,
-                Backend.storageCount(window_count, @field(Backend.StorageField, name)),
+                Backend.storageCount(counts, @field(Backend.StorageField, name)),
             );
             const size = std.mem.alignForward(usize, reserver.size, std.heap.page_size_min);
             const rc = std.os.linux.mmap(
@@ -189,7 +191,7 @@ pub export fn display_connect(
             var storage: Backend.Storage = undefined;
             inline for (fields, offsets) |name, offset| {
                 const Element = @typeInfo(@FieldType(Backend.Storage, name)).pointer.child;
-                const count = Backend.storageCount(window_count, @field(Backend.StorageField, name));
+                const count = Backend.storageCount(counts, @field(Backend.StorageField, name));
                 @field(storage, name) = @as([*]Element, @ptrCast(@alignCast(mapping[offset..].ptr)))[0..count];
             }
             const d: *Display = @ptrCast(mapping.ptr);
@@ -197,10 +199,6 @@ pub export fn display_connect(
             d.environment = environment;
             d.stream_reader = display.initReader(&d.read_buffer);
             d.stream_writer = display.initWriter(&d.write_buffer);
-            d.images = @as(
-                [*]c.struct_display_window_images,
-                @ptrCast(@alignCast(mapping[images_at..].ptr)),
-            )[0..window_count];
             d.mapping = mapping;
             var connect_err: display.ConnectError = undefined;
             const options = switch (backend) {
@@ -213,6 +211,7 @@ pub export fn display_connect(
                 d.threaded.io(),
                 &d.stream_reader,
                 &d.stream_writer,
+                counts,
                 storage,
             } ++ options) catch {
                 formatMessage(&err.message, "{f}", .{connect_err});
@@ -437,14 +436,11 @@ fn eventToC(event: *const Configured.Event, result: *c.struct_display_event) voi
 
 fn buffersToC(buffers: *const display.WindowBuffers, result: *c.struct_display_window_buffers) void {
     result.* = .{
+        .ids = buffers.ids.ptr,
         .count = @intCast(buffers.ids.len),
-        .explicit_sync = buffers.explicit_sync != null,
+        .syncobj_timelines = if (buffers.explicit_sync) |*sync| sync.timelines.ptr else null,
+        .syncobj_surface = if (buffers.explicit_sync) |*sync| sync.surface else 0,
     };
-    @memcpy(result.ids[0..buffers.ids.len], buffers.ids);
-    if (buffers.explicit_sync) |*sync| {
-        result.syncobj_surface = sync.surface;
-        @memcpy(result.syncobj_timelines[0..sync.timelines.len], sync.timelines);
-    }
 }
 
 pub export fn display_write_create_window(
@@ -516,12 +512,7 @@ pub export fn display_write_window_buffers(
 ) bool {
     const d = fromC(c_display);
     const id = d.window(window);
-    const images = &d.images[window];
-    images.* = in(c.struct_display_window_images, c_images).*;
-    if (images.count == 0 or images.count > display.max_window_images) misuse(
-        "window images with a count of {d}",
-        .{images.count},
-    );
+    const images = in(c.struct_display_window_images, c_images);
     const count = images.count;
     const memory = &images.unnamed_0;
     const window_images: display.WindowImages = .{
@@ -532,14 +523,14 @@ pub export fn display_write_window_buffers(
                 .memfd = memory.shm.memfd,
                 .size = memory.shm.size,
                 .stride = memory.shm.stride,
-                .offsets = memory.shm.offsets[0..count],
+                .offsets = array(u32, memory.shm.offsets, count, "offsets"),
             } },
             c.DISPLAY_WINDOW_IMAGES_DMABUF => .{ .dmabuf = .{
-                .fds = memory.dmabuf.fds[0..count],
-                .modifiers = memory.dmabuf.modifiers[0..count],
-                .offsets = memory.dmabuf.offsets[0..count],
-                .strides = memory.dmabuf.strides[0..count],
-                .timelines = if (memory.dmabuf.timelines[0] == -1)
+                .fds = array(c_int, memory.dmabuf.fds, count, "fds"),
+                .modifiers = array(u64, memory.dmabuf.modifiers, count, "modifiers"),
+                .offsets = array(u32, memory.dmabuf.offsets, count, "offsets"),
+                .strides = array(u32, memory.dmabuf.strides, count, "strides"),
+                .timelines = if (memory.dmabuf.timelines == null)
                     &.{}
                 else
                     memory.dmabuf.timelines[0..count],
@@ -555,6 +546,12 @@ pub export fn display_write_window_buffers(
         if (buffers) |*new| buffersToC(new, out(c.struct_display_window_buffers, c_buffers));
     }
     return true;
+}
+
+/// The window images' array, which display checks the count of.
+fn array(comptime T: type, pointer: [*c]const T, count: u32, comptime name: []const u8) []const T {
+    if (pointer == null) misuse("window images with NULL " ++ name, .{});
+    return pointer[0..count];
 }
 
 pub export fn display_write_presentation_feedback(

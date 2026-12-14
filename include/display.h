@@ -64,6 +64,13 @@ struct display_error_dialog_error {
 struct display_config {
     // The app names its windows by index, from 0 to window_count - 1.
     uint32_t window_count;
+    // The most images display_write_window_buffers takes for a window, up
+    // to 255.
+    uint32_t max_window_images;
+    // Per window, up to 255: see display_forget_renderer.  An app that
+    // restarts its renderer gives up after at most this many restarts in a
+    // row with no frame shown.
+    uint32_t max_forgotten_feedbacks;
     // Reports the pointer's motion, buttons, and wheel in the windows, as
     // DISPLAY_EVENT_POINTER events, and gives the windows the arrow cursor.
     // X11 only.
@@ -146,21 +153,19 @@ enum display_event_kind {
     DISPLAY_EVENT_POINTER,
 };
 
-enum { DISPLAY_MAX_WINDOW_IMAGES = 2 };
-
 // A window's buffers, from display_write_window_buffers or
-// DISPLAY_EVENT_WINDOW_BUFFERS.
+// DISPLAY_EVENT_WINDOW_BUFFERS.  The arrays are display's, valid until the
+// window's next display_write_window_buffers.
 struct display_window_buffers {
     // The buffers' ids, in the images' order.
-    uint32_t ids[DISPLAY_MAX_WINDOW_IMAGES];
+    const uint32_t *ids;
     uint32_t count;
-    // Whether the images came with timelines.  If so, syncobj_surface is the
-    // window's wp_linux_drm_syncobj_surface_v1, and syncobj_timelines are
+    // NULL unless the images came with timelines.  Then syncobj_surface is
+    // the window's wp_linux_drm_syncobj_surface_v1, and syncobj_timelines are
     // each buffer's wp_linux_drm_syncobj_timeline_v1.  The renderer sets an
     // acquire and a release point at each commit.
-    bool explicit_sync;
+    const uint32_t *syncobj_timelines;
     uint32_t syncobj_surface;
-    uint32_t syncobj_timelines[DISPLAY_MAX_WINDOW_IMAGES];
 };
 
 enum display_pointer_action {
@@ -273,11 +278,12 @@ enum display_window_images_memory {
     DISPLAY_WINDOW_IMAGES_DMABUF,
 };
 
-// XRGB8888 images of one size, for a window's buffers.
+// XRGB8888 images of one size, for a window's buffers.  Each array has
+// count elements.
 struct display_window_images {
     uint16_t width;
     uint16_t height;
-    // Up to DISPLAY_MAX_WINDOW_IMAGES.
+    // From 1 to display_config.max_window_images.
     uint32_t count;
     enum display_window_images_memory memory;
     union {
@@ -290,17 +296,17 @@ struct display_window_images {
             // The bytes from one row to the next.
             uint32_t stride;
             // Where each image starts in the memfd.
-            uint32_t offsets[DISPLAY_MAX_WINDOW_IMAGES];
+            const uint32_t *offsets;
         } shm;
         // Wayland: a dma-buf of one plane per image.
         struct {
-            int fds[DISPLAY_MAX_WINDOW_IMAGES];
-            uint64_t modifiers[DISPLAY_MAX_WINDOW_IMAGES];
-            uint32_t offsets[DISPLAY_MAX_WINDOW_IMAGES];
-            uint32_t strides[DISPLAY_MAX_WINDOW_IMAGES];
+            const int *fds;
+            const uint64_t *modifiers;
+            const uint32_t *offsets;
+            const uint32_t *strides;
             // A DRM syncobj timeline for each image, for explicit sync, or
-            // -1 for each without.
-            int timelines[DISPLAY_MAX_WINDOW_IMAGES];
+            // NULL without.
+            const int *timelines;
         } dmabuf;
     };
 };
@@ -311,8 +317,10 @@ struct display_window_images {
 //
 // Sets has_buffers to whether it filled buffers.  On Wayland, if the window's
 // old buffers aren't destroyed yet, it makes the new ones once they are, and
-// DISPLAY_EVENT_WINDOW_BUFFERS gives them.  The images' fds must stay open
-// until then, but display keeps its own copy of images.
+// DISPLAY_EVENT_WINDOW_BUFFERS gives them.  The images' arrays and fds must
+// stay valid until then, DISPLAY_EVENT_WINDOW_BUFFERS_REFUSED,
+// display_forget_renderer, or the window's next
+// display_write_window_buffers.
 bool display_write_window_buffers(
     struct display *display,
     struct display_write_error *err,
@@ -341,9 +349,8 @@ bool display_write_present(
 // Wayland, after the window's renderer stopped presenting into it: forgets
 // the images that display_write_window_buffers hasn't made buffers from yet,
 // and the presentation feedback still waiting.  Returns false if the window
-// already has DISPLAY_MAX_FORGOTTEN_FEEDBACKS waiting: the renderer restarted
-// that many times in a row with no frame shown.  X11 needs nothing.
-enum { DISPLAY_MAX_FORGOTTEN_FEEDBACKS = 4 };
+// already has display_config.max_forgotten_feedbacks waiting: the renderer
+// restarted that many times in a row with no frame shown.  X11 needs nothing.
 bool display_forget_renderer(struct display *display, uint32_t window);
 
 // A renderer in another process

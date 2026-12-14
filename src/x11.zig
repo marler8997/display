@@ -266,23 +266,35 @@ pub fn Connection(comptime config: display.Config) type {
         present: ?x11.Extension,
         /// Null without DRI3.
         dri3: ?Dri3,
-        /// Window i's state is windows[i], races[i] and buffers[i].
+        /// Window i's state is windows[i], races[i] and buffers[i], and
+        /// max_window_images from i * max_window_images in each of the
+        /// per-image slices.
         windows: []Window,
-        /// Set when another client destroys a window, until the server is
-        /// past the requests sent before the app got .destroyed: messages
-        /// naming the window's ids for those requests are the old window's,
-        /// also once the app creates it again.
-        races: []?Race,
-        /// The sequences of the requests this library sent to make the
-        /// server send a message past a race, whose replies are still to
-        /// come, oldest first. Other replies are the app's.
+        /// The window's syncs still to come. Another client destroying a
+        /// window starts a race: messages naming the window's ids, until the
+        /// reply to the sync sent with .destroyed, are for requests sent
+        /// before it, so they're the old window's, also once the app creates
+        /// it again.
+        races: []u8,
+        /// The requests this library sent to make the server send a message
+        /// past a race, whose replies are still to come, oldest first. Other
+        /// replies are the app's.
         syncs: Syncs,
-        /// Of the message being handled: the last request the server took.
-        message_sequence: u16,
         /// The last renderer connectRenderer made a connection for, the top
         /// 8 bits of its Present serials, never app_generation.
         renderer_generation: u8 = app_generation,
         buffers: []Buffers,
+        max_window_images: u8,
+        /// Where each image starts in the window's memfd.
+        image_offsets: []u32,
+        /// Each image's pixmap's present's serial until its IdleNotify, 0
+        /// while it's idle. An IdleNotify for a pixmap freed and made again
+        /// under the same id has an older serial.
+        image_serials: []u32,
+        /// The ids of the pixmaps writePresent copies the images into, set at
+        /// connect: X servers often don't share pixmaps with clients, as
+        /// ShmCreatePixmap would need.
+        image_pixmaps: []u32,
         gc_created: bool = false,
         /// The low 24 bits of writePresent's last serial, never 0.
         present_count: u24 = 0,
@@ -294,33 +306,39 @@ pub fn Connection(comptime config: display.Config) type {
         /// moves.
         pub const Storage = struct {
             windows: []Window,
-            races: []?Race,
+            races: []u8,
             buffers: []Buffers,
-            sync_sequences: []u16,
+            syncs: []Sync,
+            image_offsets: []u32,
+            image_serials: []u32,
+            image_pixmaps: []u32,
         };
         pub const StorageField = std.meta.FieldEnum(Storage);
 
-        pub fn storageCount(window_count: usize, field: StorageField) usize {
+        pub fn storageCount(counts: display.Counts, field: StorageField) usize {
             return switch (field) {
-                .windows, .races, .buffers => window_count,
-                .sync_sequences => 2 * window_count,
+                .windows, .races, .buffers => counts.windows,
+                .syncs => 2 * @as(usize, counts.windows),
+                .image_offsets, .image_serials, .image_pixmaps => @as(usize, counts.windows) * counts.max_window_images,
             };
         }
 
-        pub fn Arrays(comptime window_count: usize) type {
+        pub fn Arrays(comptime counts: display.Counts) type {
             return struct {
-                windows: [window_count]Window,
-                races: [window_count]?Race,
-                buffers: [window_count]Buffers,
-                sync_sequences: [storageCount(window_count, .sync_sequences)]u16,
+                windows: [storageCount(counts, .windows)]Window,
+                races: [storageCount(counts, .races)]u8,
+                buffers: [storageCount(counts, .buffers)]Buffers,
+                syncs: [storageCount(counts, .syncs)]Sync,
+                image_offsets: [storageCount(counts, .image_offsets)]u32,
+                image_serials: [storageCount(counts, .image_serials)]u32,
+                image_pixmaps: [storageCount(counts, .image_pixmaps)]u32,
 
                 pub fn storage(arrays: *@This()) Storage {
-                    return .{
-                        .windows = &arrays.windows,
-                        .races = &arrays.races,
-                        .buffers = &arrays.buffers,
-                        .sync_sequences = &arrays.sync_sequences,
-                    };
+                    var result: Storage = undefined;
+                    inline for (@typeInfo(Storage).@"struct".field_names) |name| {
+                        @field(result, name) = &@field(arrays, name);
+                    }
+                    return result;
                 }
             };
         }
@@ -328,41 +346,45 @@ pub fn Connection(comptime config: display.Config) type {
         pub const Buffers = struct {
             count: u8 = 0,
             size: display.WindowSize = undefined,
-            offsets: [display.max_window_images]u32 = undefined,
-            /// The pixmaps writePresent copies the images into: X servers
-            /// often don't share pixmaps with clients, as ShmCreatePixmap
-            /// would need.
-            ids: [display.max_window_images]u32 = undefined,
-            /// The serial of the buffer's present until its IdleNotify, 0
-            /// while it's idle. An IdleNotify for a pixmap freed and made
-            /// again under the same id has an older serial.
-            serials: [display.max_window_images]u32 = @splat(0),
+        };
+
+        /// The window's part of one of the per-image slices.
+        fn windowSlice(c: *const Self, slice: []u32, id: config.WindowId) []u32 {
+            return slice[@as(usize, @backingInt(id)) * c.max_window_images ..][0..c.max_window_images];
+        }
+
+        /// A GetInputFocus whose reply comes after every message of the
+        /// window's race.
+        pub const Sync = struct {
+            sequence: u16,
+            window: config.WindowId,
         };
 
         /// Two per window: one destroyed, created again and destroyed again
         /// before the first sync's reply. More fails.
         const Syncs = struct {
-            sequences: []u16,
+            items: []Sync,
             len: usize = 0,
 
-            fn push(syncs: *Syncs, err: *display.EventError, sequence: u16) error{Error}!void {
-                if (syncs.len == syncs.sequences.len) {
+            fn push(syncs: *Syncs, err: *display.EventError, sync: Sync) error{Error}!void {
+                if (syncs.len == syncs.items.len) {
                     err.* = .{ .x11_unexpected = .print(
                         "{d} races at once, for {d} windows",
-                        .{ syncs.len + 1, syncs.sequences.len / 2 },
+                        .{ syncs.len + 1, syncs.items.len / 2 },
                     ) };
                     return error.Error;
                 }
-                syncs.sequences[syncs.len] = sequence;
+                syncs.items[syncs.len] = sync;
                 syncs.len += 1;
             }
 
-            /// Whether the reply is to the oldest sync, which it then takes.
-            fn take(syncs: *Syncs, sequence: u16) bool {
-                if (syncs.len == 0 or syncs.sequences[0] != sequence) return false;
-                std.mem.copyForwards(u16, syncs.sequences[0 .. syncs.len - 1], syncs.sequences[1..syncs.len]);
+            /// The oldest sync, which it takes, if the reply is to it.
+            fn take(syncs: *Syncs, sequence: u16) ?Sync {
+                if (syncs.len == 0 or syncs.items[0].sequence != sequence) return null;
+                const sync = syncs.items[0];
+                std.mem.copyForwards(Sync, syncs.items[0 .. syncs.len - 1], syncs.items[1..syncs.len]);
                 syncs.len -= 1;
-                return true;
+                return sync;
             }
         };
 
@@ -379,7 +401,7 @@ pub fn Connection(comptime config: display.Config) type {
         }
 
         fn gcIdIndex(c: *const Self) usize {
-            return c.windows.len * (3 + display.max_window_images);
+            return c.windows.len * (3 + @as(usize, c.max_window_images));
         }
 
         /// An id for the app's own resources, from the top of the range,
@@ -408,8 +430,16 @@ pub fn Connection(comptime config: display.Config) type {
             return @backingInt(c.ids.addAssumeCapacity(@intCast(2 * c.windows.len + @backingInt(id))));
         }
 
+        /// The index of the window's image whose pixmap it is, if it's one.
+        fn pixmapIndex(c: *const Self, id: config.WindowId, pixmap: x11.Pixmap) ?usize {
+            const offset = c.ids.offset(@fromBackingInt(@backingInt(pixmap))) orelse return null;
+            const first = 3 * c.windows.len + @as(usize, @backingInt(id)) * c.max_window_images;
+            if (offset < first or offset - first >= c.max_window_images) return null;
+            return offset - first;
+        }
+
         fn pixmapId(c: *const Self, id: config.WindowId, index: usize) x11.Pixmap {
-            return c.ids.addAssumeCapacity(@intCast(3 * c.windows.len + @as(usize, @backingInt(id)) * display.max_window_images + index)).pixmap();
+            return c.ids.addAssumeCapacity(@intCast(3 * c.windows.len + @as(usize, @backingInt(id)) * c.max_window_images + index)).pixmap();
         }
 
         /// This library never destroys a window: window i is id i, and its
@@ -429,21 +459,6 @@ pub fn Connection(comptime config: display.Config) type {
             destroyed,
         };
 
-        /// The requests whose messages can name a destroyed window: from the
-        /// last the server took before its DestroyNotify, through the last
-        /// sent before the app got .destroyed. A message's sequence is in
-        /// the range exactly, wrapping or not, as long as fewer than 65536
-        /// requests were sent and not yet taken when the window was
-        /// destroyed.
-        const Race = struct {
-            from: u16,
-            through: u16,
-
-            fn contains(race: Race, sequence: u16) bool {
-                return sequence -% race.from <= race.through -% race.from;
-            }
-        };
-
         /// Does the setup handshake with blocking IO through io.
         pub fn connect(
             err: *display.ConnectError,
@@ -451,14 +466,15 @@ pub fn Connection(comptime config: display.Config) type {
             io: std.Io,
             stream_reader: *std.Io.net.Stream.Reader,
             stream_writer: *std.Io.net.Stream.Writer,
+            counts: display.Counts,
             storage: Storage,
             options: display.ConnectOptions,
         ) error{Error}!Self {
             inline for (@typeInfo(Storage).@"struct".field_names) |name| {
-                const count = storageCount(storage.windows.len, @field(StorageField, name));
+                const count = storageCount(counts, @field(StorageField, name));
                 if (@field(storage, name).len != count) std.debug.panic(
                     "storage for {d} windows has {d} " ++ name ++ ", not {d}",
-                    .{ storage.windows.len, @field(storage, name).len, count },
+                    .{ counts.windows, @field(storage, name).len, count },
                 );
             }
             stream_reader.*, _ = x11.draft.connect(
@@ -499,16 +515,26 @@ pub fn Connection(comptime config: display.Config) type {
                 .windows = storage.windows,
                 .races = storage.races,
                 .buffers = storage.buffers,
-                .syncs = .{ .sequences = storage.sync_sequences },
-                .message_sequence = 0,
+                .max_window_images = counts.max_window_images,
+                .image_offsets = storage.image_offsets,
+                .image_serials = storage.image_serials,
+                .image_pixmaps = storage.image_pixmaps,
+                .syncs = .{ .items = storage.syncs },
             };
             @memset(c.windows, .not_created);
-            @memset(c.races, null);
+            @memset(c.races, 0);
             @memset(c.buffers, .{});
+            @memset(c.image_serials, 0);
             c.readSetup(&c.stream_reader.interface) catch |e| {
                 err.* = .{ .x11_setup = e };
                 return error.Error;
             };
+            for (c.image_pixmaps, 0..) |*pixmap, index| {
+                pixmap.* = @backingInt(c.pixmapId(
+                    @fromBackingInt(@intCast(index / c.max_window_images)),
+                    index % c.max_window_images,
+                ));
+            }
             return c;
         }
 
@@ -620,7 +646,8 @@ pub fn Connection(comptime config: display.Config) type {
             message: []const u8,
         ) HandleErrors!?display.configure(config).Event {
             const setup = if (c.setup) |*setup| setup else {
-                if (c.syncs.take(reply.sequence)) {
+                if (c.syncs.take(reply.sequence)) |sync| {
+                    c.races[@backingInt(sync.window)] -= 1;
                     try source.discardRemaining();
                     return null;
                 }
@@ -890,9 +917,9 @@ pub fn Connection(comptime config: display.Config) type {
                 .shm => |*memory| memory,
                 .dmabuf => std.debug.panic("X11 windows take shm images only", .{}),
             };
-            if (memory.offsets.len > display.max_window_images) std.debug.panic(
-                "{d} images for a window, at most {d}",
-                .{ memory.offsets.len, display.max_window_images },
+            if (memory.offsets.len == 0 or memory.offsets.len > c.max_window_images) std.debug.panic(
+                "{d} images for a window, which takes 1 to {d}",
+                .{ memory.offsets.len, c.max_window_images },
             );
             // ShmPutImage's rows are the server's, 4 bytes a pixel at depth
             // 24 and 32
@@ -919,13 +946,12 @@ pub fn Connection(comptime config: display.Config) type {
                     .width = images.width,
                     .height = images.height,
                 });
-                buffers.ids[index] = @backingInt(pixmap);
-                buffers.offsets[index] = offset;
+                c.windowSlice(c.image_offsets, id)[index] = offset;
             }
             buffers.size = .{ .width = images.width, .height = images.height };
             buffers.count = @intCast(memory.offsets.len);
-            buffers.serials = @splat(0);
-            return .{ .ids = buffers.ids[0..buffers.count], .explicit_sync = null };
+            @memset(c.windowSlice(c.image_serials, id), 0);
+            return .{ .ids = c.windowSlice(c.image_pixmaps, id)[0..buffers.count], .explicit_sync = null };
         }
 
         pub fn writePresent(c: *Self, id: config.WindowId, index: u32) error{WriteFailed}!void {
@@ -953,13 +979,13 @@ pub fn Connection(comptime config: display.Config) type {
                 .format = .z_pixmap,
                 .send_event = false,
                 .seg = @fromBackingInt(c.segId(id)),
-                .offset = buffers.offsets[index],
+                .offset = c.windowSlice(c.image_offsets, id)[index],
             });
             c.present_count +%= 1;
             if (c.present_count == 0) c.present_count = 1;
             const serial = app_present_serial_base | c.present_count;
             try x11.present.presentPixmap(&c.sink, present.opcode_base, window, c.pixmapId(id, index), serial, .{}, 0, 0, 0);
-            buffers.serials[index] = serial;
+            c.windowSlice(c.image_serials, id)[index] = serial;
         }
 
         fn pixmapDepth(c: *const Self) x11.Depth {
@@ -1021,12 +1047,6 @@ pub fn Connection(comptime config: display.Config) type {
                     return error.Error;
                 }
                 if (buffered.len < size) return null;
-                // every message but KeymapNotify has the sequence of the last
-                // request the server took
-                if (x11.ServerMsgKind.fromU7(@truncate(buffered[0])) != .KeymapNotify) {
-                    const sequence = buffered[2..4];
-                    c.serverSequence(std.mem.readInt(u16, sequence, builtin.cpu.arch.endian()));
-                }
                 var reader: std.Io.Reader = .fixed(buffered[0..size]);
                 buffered_reader.toss(size);
                 var source: x11.Source = .initAfterSetup(&reader);
@@ -1187,13 +1207,11 @@ pub fn Connection(comptime config: display.Config) type {
                         },
                     }
                     state.* = .destroyed;
-                    c.races[@backingInt(id)] = .{
-                        .from = c.message_sequence,
-                        .through = c.sink.sequence,
-                    };
-                    // its reply is past the race, which ends it
+                    // its reply is past every message for a request sent
+                    // before the app gets .destroyed
+                    c.races[@backingInt(id)] += 1;
                     try c.sink.GetInputFocus();
-                    try c.syncs.push(err, c.sink.sequence);
+                    try c.syncs.push(err, .{ .sequence = c.sink.sequence, .window = id });
                     return .{ .destroyed = id };
                 },
                 .Reply => return c.readSetupReply(err, source, try source.read2(.Reply), message),
@@ -1217,11 +1235,10 @@ pub fn Connection(comptime config: display.Config) type {
                         if (idle.serial >> 24 != app_generation) return null;
                         const id = try c.createdWindow(err, idle.window, "Present IdleNotify") orelse
                             return null;
-                        const buffers = &c.buffers[@backingInt(id)];
-                        for (&buffers.serials, 0..) |*serial, index| {
-                            if (c.pixmapId(id, index) != idle.pixmap) continue;
+                        if (c.pixmapIndex(id, idle.pixmap)) |index| {
                             // from a present into a pixmap since freed
-                            if (index >= buffers.count or serial.* != idle.serial) return null;
+                            const serial = &c.windowSlice(c.image_serials, id)[index];
+                            if (index >= c.buffers[@backingInt(id)].count or serial.* != idle.serial) return null;
                             serial.* = 0;
                             return .{ .buffer_released = .{ .window = id, .index = @intCast(index) } };
                         }
@@ -1364,18 +1381,7 @@ pub fn Connection(comptime config: display.Config) type {
         /// Whether the message being handled, which names the window, is for
         /// a request sent before the window was destroyed.
         fn oldWindowMessage(c: *const Self, id: config.WindowId) bool {
-            const race = c.races[@backingInt(id)] orelse return false;
-            return race.contains(c.message_sequence);
-        }
-
-        fn serverSequence(c: *Self, sequence: u16) void {
-            c.message_sequence = sequence;
-            // messages come in the order the server took the requests, so
-            // one past a race comes after every message in it
-            for (c.races) |*maybe_race| {
-                const race = maybe_race.* orelse continue;
-                if (!race.contains(sequence)) maybe_race.* = null;
-            }
+            return c.races[@backingInt(id)] != 0;
         }
 
         fn windowId(c: *const Self, id: config.WindowId, comptime api: []const u8) x11.Window {
@@ -1406,7 +1412,8 @@ pub fn errorDialog(
     var write_buffer: [display.write_buffer_size]u8 = undefined;
     var stream_reader = display.initReader(&read_buffer);
     var stream_writer = display.initWriter(&write_buffer);
-    var arrays: DialogConnection.Arrays(1) = undefined;
+    const counts: display.Counts = .{ .windows = 1, .max_window_images = 0, .max_forgotten_feedbacks = 0 };
+    var arrays: DialogConnection.Arrays(counts) = undefined;
     var c = blk: {
         var connect_err: display.ConnectError = undefined;
         break :blk DialogConnection.connect(
@@ -1415,6 +1422,7 @@ pub fn errorDialog(
             io,
             &stream_reader,
             &stream_writer,
+            counts,
             arrays.storage(),
             .{ .pointer = false },
         ) catch {
@@ -1595,9 +1603,12 @@ test "a CompleteNotify for a restarted renderer's presents is ignored" {
     stream_reader.interface = .fixed(std.mem.asBytes(&bytes));
     const Test = Connection(.{ .WindowId = enum { only } });
     var windows: [1]Test.Window = .{.{ .created = .{ .width = 1, .height = 1 } }};
-    var races: [1]?Test.Race = .{null};
+    var races: [1]u8 = .{0};
     var buffers: [1]Test.Buffers = .{.{}};
-    var sync_sequences: [2]u16 = undefined;
+    var syncs: [2]Test.Sync = undefined;
+    var image_offsets: [1]u32 = undefined;
+    var image_serials: [1]u32 = .{0};
+    var image_pixmaps: [1]u32 = undefined;
     var c: Test = .{
         .io = undefined,
         .stream = undefined,
@@ -1624,8 +1635,11 @@ test "a CompleteNotify for a restarted renderer's presents is ignored" {
         .windows = &windows,
         .races = &races,
         .buffers = &buffers,
-        .syncs = .{ .sequences = &sync_sequences },
-        .message_sequence = 0,
+        .max_window_images = 1,
+        .image_offsets = &image_offsets,
+        .image_serials = &image_serials,
+        .image_pixmaps = &image_pixmaps,
+        .syncs = .{ .items = &syncs },
         .renderer_generation = 2,
     };
     var err: display.EventError = undefined;
@@ -1660,9 +1674,12 @@ test "a window another client destroyed" {
     var writer: std.Io.Writer = .fixed(&write_buffer);
     const Test = Connection(.{ .WindowId = enum { only } });
     var windows: [1]Test.Window = .{.{ .created = .{ .width = 1, .height = 1 } }};
-    var races: [1]?Test.Race = .{null};
+    var races: [1]u8 = .{0};
     var buffers: [1]Test.Buffers = .{.{}};
-    var sync_sequences: [2]u16 = undefined;
+    var syncs: [2]Test.Sync = undefined;
+    var image_offsets: [1]u32 = undefined;
+    var image_serials: [1]u32 = .{0};
+    var image_pixmaps: [1]u32 = undefined;
     var c: Test = .{
         .io = undefined,
         .stream = undefined,
@@ -1689,8 +1706,11 @@ test "a window another client destroyed" {
         .windows = &windows,
         .races = &races,
         .buffers = &buffers,
-        .syncs = .{ .sequences = &sync_sequences },
-        .message_sequence = 0,
+        .max_window_images = 1,
+        .image_offsets = &image_offsets,
+        .image_serials = &image_serials,
+        .image_pixmaps = &image_pixmaps,
+        .syncs = .{ .items = &syncs },
     };
     var err: display.EventError = undefined;
     const destroyed = try c.handleBufferedEvents(&err) orelse return error.TestNoEvent;
@@ -1699,7 +1719,7 @@ test "a window another client destroyed" {
     c.windows[0] = .{ .create_sent = .{ .width = 1, .height = 1 } };
     const after = try c.handleBufferedEvents(&err) orelse return error.TestNoEvent;
     try std.testing.expectEqual(4, after.x11_error.sequence);
-    try std.testing.expectEqual(null, c.races[0]);
+    try std.testing.expectEqual(0, c.races[0]);
     try std.testing.expectEqual(0, c.syncs.len);
 }
 

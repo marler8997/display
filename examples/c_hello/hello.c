@@ -54,6 +54,8 @@ struct frames {
     bool in_flight;
     bool busy[IMAGE_COUNT];
     bool dirty;
+    // Where each image starts, which display reads until it has the buffers.
+    uint32_t offsets[IMAGE_COUNT];
 };
 
 static uint32_t image_size(const struct frames *frames)
@@ -93,9 +95,10 @@ static void resize(struct frames *frames, struct display *display, uint16_t widt
             .memfd = frames->memfd,
             .size = frames->memfd_size,
             .stride = (uint32_t)width * 4,
+            .offsets = frames->offsets,
         },
     };
-    for (uint32_t i = 0; i < IMAGE_COUNT; i++) images.shm.offsets[i] = i * image_size(frames);
+    for (uint32_t i = 0; i < IMAGE_COUNT; i++) frames->offsets[i] = i * image_size(frames);
     struct display_write_error err;
     struct display_window_buffers buffers;
     if (!display_write_window_buffers(display, &err, WINDOW_MAIN, &images, &frames->ready, &buffers)) {
@@ -128,7 +131,14 @@ int main(void)
     struct display *display;
     {
         struct display_connect_error err;
-        display = display_connect(&(struct display_config){.window_count = WINDOW_COUNT}, environ, &err);
+        display = display_connect(
+            &(struct display_config){
+                .window_count = WINDOW_COUNT,
+                .max_window_images = IMAGE_COUNT,
+                .max_forgotten_feedbacks = 0,
+            },
+            environ,
+            &err);
         if (!display) die("%s", err.message);
     }
     struct frames frames = {.memfd = memfd_create("hello", 0)};

@@ -4,6 +4,22 @@ pub const Config = struct {
     WindowId: type = enum {},
 };
 
+/// What a connection's storage is sized for, besides its windows.
+pub const Limits = struct {
+    /// The most images writeWindowBuffers takes for a window.
+    max_window_images: u8,
+    /// Per window: see forgetRenderer. An app that restarts its renderer
+    /// gives up after at most this many restarts in a row with no frame
+    /// shown.
+    max_forgotten_feedbacks: u8,
+};
+
+pub const Counts = struct {
+    windows: u32,
+    max_window_images: u8,
+    max_forgotten_feedbacks: u8,
+};
+
 pub const ConnectOptions = struct {
     /// Reports the pointer's motion, buttons and wheel in the windows, as
     /// .pointer events, and gives them the arrow cursor. X11 only for now.
@@ -19,7 +35,6 @@ pub fn configure(config: Config) type {
 
         pub const read_buffer_size = display.read_buffer_size;
         pub const write_buffer_size = display.write_buffer_size;
-        pub const max_forgotten_feedbacks = display.max_forgotten_feedbacks;
 
         pub const initReader = display.initReader;
         pub const initWriter = display.initWriter;
@@ -28,14 +43,22 @@ pub fn configure(config: Config) type {
         pub const ConnectOptions = display.ConnectOptions;
         pub const PresentError = display.PresentError;
 
-        const window_count = @typeInfo(config.WindowId).@"enum".field_names.len;
+        fn counts(limits: display.Limits) display.Counts {
+            return .{
+                .windows = @typeInfo(config.WindowId).@"enum".field_names.len,
+                .max_window_images = limits.max_window_images,
+                .max_forgotten_feedbacks = limits.max_forgotten_feedbacks,
+            };
+        }
 
         /// Room for the connection's state for each window, for one display
         /// server or the other: connect picks.
-        pub const Storage = union {
-            wayland: wayland.Connection(config).Arrays(window_count),
-            x11: x11.Connection(config).Arrays(window_count),
-        };
+        pub fn Storage(comptime limits: display.Limits) type {
+            return union {
+                wayland: wayland.Connection(config).Arrays(counts(limits)),
+                x11: x11.Connection(config).Arrays(counts(limits)),
+            };
+        }
 
         /// The connection keeps pointers to stream_reader and stream_writer,
         /// from initReader and initWriter, and into storage, so they mustn't
@@ -46,7 +69,8 @@ pub fn configure(config: Config) type {
             io: std.Io,
             stream_reader: *std.Io.net.Stream.Reader,
             stream_writer: *std.Io.net.Stream.Writer,
-            storage: *Storage,
+            comptime limits: display.Limits,
+            storage: *Storage(limits),
             options: display.ConnectOptions,
         ) error{Error}!Connection {
             switch (env.*) {
@@ -58,6 +82,7 @@ pub fn configure(config: Config) type {
                         io,
                         stream_reader,
                         stream_writer,
+                        counts(limits),
                         storage.wayland.storage(),
                     ) };
                 },
@@ -69,6 +94,7 @@ pub fn configure(config: Config) type {
                         io,
                         stream_reader,
                         stream_writer,
+                        counts(limits),
                         storage.x11.storage(),
                         options,
                     ) };
@@ -189,8 +215,10 @@ pub fn configure(config: Config) type {
             /// which a renderer can use at once. X11 takes shm images only,
             /// with a stride of 4 bytes per pixel. Call it only with no
             /// frame in flight. The images' slices and fds must stay valid
-            /// until it returns buffers, the .window_buffers event, or
-            /// forgetRenderer.
+            /// until it returns buffers, the .window_buffers or
+            /// .window_buffers_refused event, forgetRenderer, or the window's
+            /// next writeWindowBuffers. The returned buffers' slices are valid
+            /// until the window's next writeWindowBuffers.
             pub fn writeWindowBuffers(
                 c: *Connection,
                 id: config.WindowId,
@@ -363,6 +391,14 @@ pub const EventError = union(enum) {
     /// The compositor closes the connection after it.
     wayland_error: struct { object: u32, code: u32, message: Text },
     wayland_unexpected: struct { object: u32, opcode: u16 },
+    /// A delete_id of an object the compositor hadn't destroyed.
+    wayland_unexpected_delete: u32,
+    /// The compositor made a dma-buf buffer with an id past the ones the
+    /// buffers it can have at once take.
+    wayland_made_id: struct { object: u32, count: u32 },
+    /// The compositor made a dma-buf buffer with the id of one it made
+    /// before, which the app hasn't destroyed.
+    wayland_made_id_live: struct { object: u32, window: u32 },
     wayland_configure_size: struct { width: i32, height: i32 },
     wayland_missing_global: []const u8,
 
@@ -427,6 +463,19 @@ pub const EventError = union(enum) {
                 "unexpected Wayland event {d} on object {d}",
                 .{ u.opcode, u.object },
             ),
+            .wayland_unexpected_delete => |object| try writer.print(
+                "the compositor deleted id {d}, which it hadn't destroyed",
+                .{object},
+            ),
+            .wayland_made_id => |m| try writer.print(
+                "the compositor made a dma-buf buffer with id 0x{x}, past the {d} ids from 0xff000000 " ++
+                    "that the buffers it can have at once take",
+                .{ m.object, m.count },
+            ),
+            .wayland_made_id_live => |m| try writer.print(
+                "the compositor made a dma-buf buffer with id 0x{x}, which window {d}'s buffer still has",
+                .{ m.object, m.window },
+            ),
             .wayland_configure_size => |s| try writer.print(
                 "Wayland configure of size {d}x{d}",
                 .{ s.width, s.height },
@@ -458,7 +507,7 @@ pub const WindowHandle = union(X11OrWayland) {
     x11: u32,
 };
 
-/// XRGB8888 images of one size, at most max_window_images.
+/// XRGB8888 images of one size, at most Limits.max_window_images.
 pub const WindowImages = struct {
     width: u16,
     height: u16,
@@ -502,8 +551,6 @@ pub const WindowBuffers = struct {
     pub const ExplicitSync = struct { surface: u32, timelines: []const u32 };
 };
 
-pub const max_window_images = 2;
-
 /// A stream reader for connect, reading into `buffer`. connect gives it its
 /// socket.
 pub fn initReader(buffer: []u8) std.Io.net.Stream.Reader {
@@ -515,10 +562,6 @@ pub fn initReader(buffer: []u8) std.Io.net.Stream.Reader {
 pub fn initWriter(buffer: []u8) std.Io.net.Stream.Writer {
     return .init(undefined, undefined, buffer);
 }
-
-/// Per window: see forgetRenderer. An app that restarts its renderer gives up
-/// after at most this many restarts in a row with no frame shown.
-pub const max_forgotten_feedbacks = 4;
 
 /// Standard sizes for the buffers a connection reads and writes through:
 /// 4096 is the largest message libwayland sends or accepts.

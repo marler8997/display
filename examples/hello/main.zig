@@ -7,6 +7,7 @@ const linux = std.os.linux;
 const display = @import("display").configure(.{ .WindowId = enum { main } });
 
 const image_count = 2;
+const limits: @import("display").Limits = .{ .max_window_images = image_count, .max_forgotten_feedbacks = 0 };
 const colors = [_]u32{ 0x2e3440, 0x5e81ac, 0xa3be8c, 0xd08770 };
 
 pub fn main(init: std.process.Init.Minimal) !void {
@@ -23,10 +24,10 @@ pub fn main(init: std.process.Init.Minimal) !void {
     var write_buffer: [display.write_buffer_size]u8 = undefined;
     var stream_reader = display.initReader(&read_buffer);
     var stream_writer = display.initWriter(&write_buffer);
-    var storage: display.Storage = undefined;
+    var storage: display.Storage(limits) = undefined;
     var connection = connection: {
         var err: display.ConnectError = undefined;
-        break :connection display.connect(&err, &env, io, &stream_reader, &stream_writer, &storage, .{}) catch
+        break :connection display.connect(&err, &env, io, &stream_reader, &stream_writer, limits, &storage, .{}) catch
             errExit("{f}", .{err});
     };
     defer connection.close();

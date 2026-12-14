@@ -46,9 +46,14 @@ The example takes the same steps as any app that uses display:
    `display.write_buffer_size`.
 3. `connect` connects to the display server and starts the setup. It gives
    the reader and writer their socket. It keeps the state of each window in
-   your `display.Storage`. The connection keeps pointers to the reader, the
-   writer, and the storage, so they must not move while the connection is
-   open. `connect` takes these options:
+   your `display.Storage(limits)`, which `display.Limits` sizes:
+   - `max_window_images`: the most images a window's buffers are made from.
+   - `max_forgotten_feedbacks`: how many times in a row a window's renderer
+     can restart with no frame shown. See `forgetRenderer`.
+
+   The connection keeps pointers to the reader, the writer, and the storage,
+   so they must not move while the connection is open. `connect` takes these
+   options:
    - `pointer`: whether display reports the pointer's motion, buttons, and
      wheel as `.pointer` events. The option also gives the windows the arrow
      cursor. X11 only.

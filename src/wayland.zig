@@ -45,12 +45,24 @@ pub fn Connection(comptime config: display.Config) type {
         /// Null if the compositor has no linux-drm-syncobj-v1, or takes no
         /// dma-bufs.
         syncobj_manager: wl.object,
+        max_window_images: u8,
+        max_forgotten_feedbacks: u8,
         windows: []?Window,
-        /// Objects the app destroyed whose ids the compositor hasn't deleted
-        /// yet. A buffer among them can still be sent a release made before
-        /// the destroy.
-        destroyed: []Destroyed,
-        destroyed_count: u32,
+        /// Window i's images are max_window_images long from
+        /// i * max_window_images. A dma-buf image's buffer is the
+        /// compositor's own id, .null until it makes the buffer, and for good
+        /// if it fails.
+        buffers: []wl.object,
+        /// With the window's syncobj_surface, each buffer's timeline.
+        timelines: []wl.object,
+        /// By id: the window of each of this library's objects that the
+        /// compositor sends events to or deletes the id of, other than the
+        /// globals.
+        owners: []?Owner,
+        /// By id from server_id_start: the window of each dma-buf buffer the
+        /// compositor made, until the window's stale_sync after it destroyed
+        /// the buffer.
+        made: []?Made,
 
         const Self = @This();
 
@@ -67,9 +79,9 @@ pub fn Connection(comptime config: display.Config) type {
         /// New buffers wait for every old object's id to be deleted, so the
         /// old pool, params and syncobj surface are gone before new ones are
         /// made.
-        fn objectCount(window_count: usize) usize {
-            return 12 + window_count *
-                (3 + 2 + 2 + 1 + 1 + 1 + 5 * display.max_window_images + display.max_forgotten_feedbacks);
+        fn objectCount(counts: display.Counts) usize {
+            return 12 + @as(usize, counts.windows) *
+                (3 + 2 + 2 + 1 + 1 + 1 + 5 * @as(usize, counts.max_window_images) + counts.max_forgotten_feedbacks);
         }
 
         /// Room for the connection's per-window state, each slice
@@ -77,35 +89,80 @@ pub fn Connection(comptime config: display.Config) type {
         /// moves.
         pub const Storage = struct {
             windows: []?Window,
+            buffers: []wl.object,
+            timelines: []wl.object,
             id_recycle_stack: []wl.object,
-            destroyed: []Destroyed,
+            owners: []?Owner,
+            made: []?Made,
         };
         pub const StorageField = std.meta.FieldEnum(Storage);
 
-        pub fn storageCount(window_count: usize, field: StorageField) usize {
+        pub fn storageCount(counts: display.Counts, field: StorageField) usize {
             return switch (field) {
-                .windows => window_count,
-                .id_recycle_stack, .destroyed => objectCount(window_count),
+                .windows => counts.windows,
+                .buffers, .timelines => @as(usize, counts.windows) * counts.max_window_images,
+                .id_recycle_stack => objectCount(counts),
+                // ids count from 1, and at most objectCount are live
+                .owners => objectCount(counts) + 1,
+                // the compositor reuses the ids of buffers it destroyed, and
+                // a window has at most max_window_images
+                .made => @as(usize, counts.windows) * counts.max_window_images,
             };
         }
 
-        pub fn Arrays(comptime window_count: usize) type {
+        pub fn Arrays(comptime counts: display.Counts) type {
             return struct {
-                windows: [window_count]?Window,
-                id_recycle_stack: [objectCount(window_count)]wl.object,
-                destroyed: [objectCount(window_count)]Destroyed,
+                windows: [storageCount(counts, .windows)]?Window,
+                buffers: [storageCount(counts, .buffers)]wl.object,
+                timelines: [storageCount(counts, .timelines)]wl.object,
+                id_recycle_stack: [storageCount(counts, .id_recycle_stack)]wl.object,
+                owners: [storageCount(counts, .owners)]?Owner,
+                made: [storageCount(counts, .made)]?Made,
 
                 pub fn storage(arrays: *@This()) Storage {
-                    return .{
-                        .windows = &arrays.windows,
-                        .id_recycle_stack = &arrays.id_recycle_stack,
-                        .destroyed = &arrays.destroyed,
-                    };
+                    var result: Storage = undefined;
+                    inline for (@typeInfo(Storage).@"struct".field_names) |name| {
+                        @field(result, name) = &@field(arrays, name);
+                    }
+                    return result;
                 }
             };
         }
 
-        pub const Destroyed = struct { object: wl.object, window: config.WindowId };
+        pub const Owner = union(enum) {
+            /// One of the two syncs of connect's setup.
+            setup_sync,
+            window: WindowObject,
+        };
+
+        pub const WindowObject = struct {
+            window: config.WindowId,
+            object: union(enum) {
+                surface,
+                xdg_surface,
+                xdg_toplevel,
+                feedback,
+                /// A feedback forgetRenderer took, whose answer is ignored.
+                forgotten,
+                delete_sync,
+                stale_sync,
+                params: u8,
+                /// An shm image's buffer.
+                buffer: u8,
+                /// Destroyed by the app. A buffer can still be sent a release
+                /// made before the destroy.
+                destroyed,
+                /// A callback or feedback after its last event, which the
+                /// compositor destroys.
+                answered,
+            },
+        };
+
+        pub const Made = struct {
+            window: config.WindowId,
+            /// The image, or null once the window destroyed the buffer.
+            image: ?u8,
+        };
 
         pub const Window = struct {
             surface: wl.object,
@@ -118,41 +175,33 @@ pub fn Connection(comptime config: display.Config) type {
             /// xdg_surface's configure that follows.
             next_size: display.WindowSize,
             configured: bool,
-            /// The window's buffers. A dma-buf image's is the compositor's own
-            /// id, .null until it makes the buffer, and for good if it fails.
-            buffers: [display.max_window_images]wl.object,
             buffer_count: u8,
-            /// Each dma-buf image's params, until the compositor answers them
-            /// with its buffer or a failure, .null after. Until every one is
-            /// answered, new images wait in replacement.
-            params: [display.max_window_images]wl.object,
+            /// The dma-buf images whose params the compositor hasn't answered
+            /// with a buffer or a failure. Until it answers every one, new
+            /// images wait in replacement.
+            params_pending: u8,
             /// Whether the renderer gets the answered buffers, in a
             /// .window_buffers or .window_buffers_refused, which
             /// forgetRenderer cancels.
             give_buffers: bool,
-            /// The compositor's ids of dma-buf buffers the window destroyed,
-            /// whose events can come until stale_sync's done.
-            stale_buffers: [display.max_window_images]wl.object,
             stale_sync: wl.object,
             /// Null unless the buffers came from images with timelines, then
-            /// the surface's wp_linux_drm_syncobj_surface_v1, with each
-            /// buffer's timeline in timelines.
+            /// the surface's wp_linux_drm_syncobj_surface_v1.
             syncobj_surface: wl.object,
-            timelines: [display.max_window_images]wl.object,
             buffer_size: display.WindowSize,
             /// Objects of the window's old buffers whose ids aren't deleted
             /// yet. Until they are, new images wait in replacement, so a
             /// window never has more than two sets of buffers.
-            deleting: u8,
+            deleting: u16,
             replacement: ?display.WindowImages,
             /// The compositor queues delete_id events until it sends another
             /// event, so a sync's done brings the ones replacement waits for.
             delete_sync: wl.object,
             /// The frame in flight's presentation feedback, or frame callback.
             feedback: wl.object,
-            /// Feedbacks forgetRenderer took from feedback, whose answers are
-            /// ignored until their ids are deleted, .null when free.
-            forgotten: [display.max_forgotten_feedbacks]wl.object,
+            /// Feedbacks forgetRenderer took from feedback, whose ids aren't
+            /// deleted yet.
+            forgotten_count: u8,
         };
 
         /// Connects with blocking IO through io, and writes the requests for
@@ -163,13 +212,14 @@ pub fn Connection(comptime config: display.Config) type {
             io: std.Io,
             stream_reader: *std.Io.net.Stream.Reader,
             stream_writer: *std.Io.net.Stream.Writer,
+            counts: display.Counts,
             storage: Storage,
         ) error{Error}!Self {
             inline for (@typeInfo(Storage).@"struct".field_names) |name| {
-                const count = storageCount(storage.windows.len, @field(StorageField, name));
+                const count = storageCount(counts, @field(StorageField, name));
                 if (@field(storage, name).len != count) std.debug.panic(
                     "storage for {d} windows has {d} " ++ name ++ ", not {d}",
-                    .{ storage.windows.len, @field(storage, name).len, count },
+                    .{ counts.windows, @field(storage, name).len, count },
                 );
             }
             const addr = blk: {
@@ -212,11 +262,15 @@ pub fn Connection(comptime config: display.Config) type {
                 .feedback_linux_dmabuf = .null,
                 .feedback = .null,
                 .syncobj_manager = .null,
+                .max_window_images = counts.max_window_images,
+                .max_forgotten_feedbacks = counts.max_forgotten_feedbacks,
                 .windows = storage.windows,
-                .destroyed = storage.destroyed,
-                .destroyed_count = 0,
+                .buffers = storage.buffers,
+                .timelines = storage.timelines,
+                .owners = storage.owners,
+                .made = storage.made,
             };
-            @memset(c.windows, null);
+            c.initStorage();
             c.writeSetup(&c.stream_writer.interface) catch |e| {
                 err.* = .{ .wayland_setup = e };
                 return error.Error;
@@ -227,7 +281,7 @@ pub fn Connection(comptime config: display.Config) type {
         fn writeSetup(c: *Self, writer: *std.Io.Writer) error{WriteFailed}!void {
             c.registry = c.newId();
             try wl.display.get_registry(writer, .display, c.registry);
-            c.sync_callback = c.newId();
+            c.sync_callback = c.newOwnedId(.setup_sync);
             try wl.display.sync(writer, .display, c.sync_callback);
             try writer.flush();
         }
@@ -265,26 +319,23 @@ pub fn Connection(comptime config: display.Config) type {
             );
             const writer = &c.stream_writer.interface;
             const window: Window = .{
-                .surface = c.newId(),
-                .xdg_surface = c.newId(),
-                .xdg_toplevel = c.newId(),
+                .surface = c.newWindowId(id, .surface),
+                .xdg_surface = c.newWindowId(id, .xdg_surface),
+                .xdg_toplevel = c.newWindowId(id, .xdg_toplevel),
                 .size = size,
                 .next_size = size,
                 .configured = false,
-                .buffers = undefined,
                 .buffer_count = 0,
-                .params = @splat(.null),
+                .params_pending = 0,
                 .give_buffers = false,
-                .stale_buffers = @splat(.null),
                 .stale_sync = .null,
                 .syncobj_surface = .null,
-                .timelines = undefined,
                 .buffer_size = undefined,
                 .deleting = 0,
                 .replacement = null,
                 .delete_sync = .null,
                 .feedback = .null,
-                .forgotten = @splat(.null),
+                .forgotten_count = 0,
             };
             try wl.compositor.create_surface(writer, c.compositor, window.surface);
             try wl.xdg_wm_base.get_xdg_surface(
@@ -367,21 +418,39 @@ pub fn Connection(comptime config: display.Config) type {
                 },
                 wl.display.event.delete_id => {
                     const id: wl.object = @fromBackingInt(try takeU32(reader));
-                    c.deleteId(id);
-                    for (c.windows) |*maybe_window| {
-                        const window = if (maybe_window.*) |*window| window else continue;
-                        const slot = std.mem.indexOfScalar(wl.object, &window.forgotten, id) orelse
-                            continue;
-                        window.forgotten[slot] = .null;
-                        return null;
-                    }
-                    const index = c.destroyedIndex(id) orelse return null;
-                    const window_id = c.destroyed[index].window;
-                    c.destroyed[index] = c.destroyed[c.destroyed_count - 1];
-                    c.destroyed_count -= 1;
+                    const owner_slot = c.ownerSlot(id) orelse {
+                        err.* = .{ .wayland_unexpected_delete = @backingInt(id) };
+                        return error.Error;
+                    };
+                    const owner = owner_slot.* orelse {
+                        err.* = .{ .wayland_unexpected_delete = @backingInt(id) };
+                        return error.Error;
+                    };
+                    const object = switch (owner) {
+                        .setup_sync => {
+                            owner_slot.* = null;
+                            c.deleteId(id);
+                            return null;
+                        },
+                        .window => |object| object,
+                    };
+                    const window_id = object.window;
                     const window = &c.windows[@backingInt(window_id)].?;
-                    window.deleting -= 1;
-                    if (window.deleting != 0) return null;
+                    switch (object.object) {
+                        .answered => {},
+                        .forgotten => window.forgotten_count -= 1,
+                        .destroyed => window.deleting -= 1,
+                        // the compositor destroys only the others
+                        else => {
+                            err.* = .{ .wayland_unexpected_delete = @backingInt(id) };
+                            return error.Error;
+                        },
+                    }
+                    owner_slot.* = null;
+                    c.deleteId(id);
+                    if (object.object != .destroyed) return null;
+                    // with params pending, their answers make it
+                    if (window.deleting != 0 or window.params_pending != 0) return null;
                     const images = window.replacement orelse return null;
                     window.replacement = null;
                     const buffers = try c.makeBuffers(window_id, &images) orelse return null;
@@ -470,7 +539,7 @@ pub fn Connection(comptime config: display.Config) type {
                         name,
                     );
                 };
-                c.sync_callback = c.newId();
+                c.sync_callback = c.newOwnedId(.setup_sync);
                 try wl.display.sync(writer, .display, c.sync_callback);
                 return if (c.syncobj_manager != .null) .explicit_sync else null;
             }
@@ -533,10 +602,6 @@ pub fn Connection(comptime config: display.Config) type {
                 },
                 else => return unexpected(err, sender, opcode),
             };
-            if (c.destroyedIndex(sender) != null) {
-                try reader.discardAll(size -| 8);
-                return null;
-            }
             if (sender == c.xdg_wm_base) switch (opcode) {
                 wl.xdg_wm_base.event.ping => {
                     try wl.xdg_wm_base.pong(writer, c.xdg_wm_base, try takeU32(reader));
@@ -544,41 +609,61 @@ pub fn Connection(comptime config: display.Config) type {
                 },
                 else => return unexpected(err, sender, opcode),
             };
-            for (c.windows, 0..) |*maybe_window, index| {
-                const window = if (maybe_window.*) |*window| window else continue;
-                const id: config.WindowId = @fromBackingInt(@intCast(index));
-                if (sender == window.surface) {
+            if (@backingInt(sender) >= server_id_start) {
+                const made = c.madeSlot(sender) orelse return unexpected(err, sender, opcode);
+                const buffer = made.* orelse return unexpected(err, sender, opcode);
+                // a release, sent before the compositor took the destroy
+                const image = buffer.image orelse {
+                    try reader.discardAll(size -| 8);
+                    return null;
+                };
+                return c.bufferEvent(err, reader, sender, opcode, size, buffer.window, image);
+            }
+            const owner = if (c.ownerSlot(sender)) |slot| owner: {
+                if (slot.*) |*owner| break :owner owner;
+                return unexpected(err, sender, opcode);
+            } else return unexpected(err, sender, opcode);
+            const object = switch (owner.*) {
+                .window => |*object| object,
+                // the sync_callback, handled above
+                .setup_sync => return unexpected(err, sender, opcode),
+            };
+            const id = object.window;
+            const window = &c.windows[@backingInt(id)].?;
+            switch (object.object) {
+                .surface => {
                     // the outputs it entered or left
                     try reader.discardAll(size -| 8);
                     return null;
-                }
-                if (sender == window.delete_sync) {
+                },
+                .delete_sync => {
                     _ = try takeU32(reader);
+                    object.object = .answered;
                     window.delete_sync = .null;
                     // buffers destroyed after the sync, whose delete_ids the
                     // compositor can still be holding, until it sends another
                     // event
                     if (window.replacement != null) {
-                        window.delete_sync = c.newId();
+                        window.delete_sync = c.newWindowId(id, .delete_sync);
                         try wl.display.sync(writer, .display, window.delete_sync);
                         try writer.flush();
                     }
                     return null;
-                }
-                if (std.mem.indexOfScalar(wl.object, &window.forgotten, sender) != null) {
-                    // presented, discarded or sync_output, or a callback's done
+                },
+                // presented, discarded or sync_output, or a callback's done
+                .forgotten, .destroyed => {
                     try reader.discardAll(size -| 8);
                     return null;
-                }
-                if (sender == window.feedback and c.presentation == .null) switch (opcode) {
+                },
+                .feedback => if (c.presentation == .null) switch (opcode) {
                     wl.callback.event.done => {
                         _ = try takeU32(reader);
+                        object.object = .answered;
                         window.feedback = .null;
                         return .{ .shown = id };
                     },
                     else => return unexpected(err, sender, opcode),
-                };
-                if (sender == window.feedback) switch (opcode) {
+                } else switch (opcode) {
                     wl.presentation_feedback.event.sync_output => {
                         _ = try takeU32(reader);
                         return null;
@@ -588,52 +673,54 @@ pub fn Connection(comptime config: display.Config) type {
                     wl.presentation_feedback.event.discarded,
                     => {
                         try reader.discardAll(size -| 8);
+                        object.object = .answered;
                         window.feedback = .null;
                         return .{ .shown = id };
                     },
                     else => return unexpected(err, sender, opcode),
-                };
-                if (sender == window.stale_sync) {
+                },
+                .stale_sync => {
                     _ = try takeU32(reader);
+                    object.object = .answered;
                     window.stale_sync = .null;
-                    window.stale_buffers = @splat(.null);
+                    for (c.made) |*made| {
+                        const buffer = made.* orelse continue;
+                        if (buffer.window == id and buffer.image == null) made.* = null;
+                    }
                     return null;
-                }
-                if (std.mem.indexOfScalar(wl.object, &window.stale_buffers, sender) != null) {
-                    // a release, sent before the compositor took the destroy
-                    try reader.discardAll(size -| 8);
-                    return null;
-                }
-                if (std.mem.indexOfScalar(wl.object, &window.params, sender)) |image| {
+                },
+                .answered => return unexpected(err, sender, opcode),
+                .params => |image| {
                     switch (opcode) {
                         wl.linux_buffer_params.event.created => {
-                            window.buffers[image] = @fromBackingInt(try takeU32(reader));
+                            const buffer: wl.object = @fromBackingInt(try takeU32(reader));
+                            const made = c.madeSlot(buffer) orelse {
+                                err.* = .{ .wayland_made_id = .{
+                                    .object = @backingInt(buffer),
+                                    .count = @intCast(c.made.len),
+                                } };
+                                return error.Error;
+                            };
+                            if (made.*) |live| {
+                                err.* = .{ .wayland_made_id_live = .{
+                                    .object = @backingInt(buffer),
+                                    .window = @backingInt(live.window),
+                                } };
+                                return error.Error;
+                            }
+                            made.* = .{ .window = id, .image = image };
+                            c.windowSlice(c.buffers, id)[image] = buffer;
                         },
                         wl.linux_buffer_params.event.failed => {},
                         else => return unexpected(err, sender, opcode),
                     }
                     try wl.linux_buffer_params.destroy(writer, sender);
                     c.addDestroyed(sender, id);
-                    window.params[image] = .null;
+                    window.params_pending -= 1;
                     return c.paramsAnswered(id, window);
-                }
-                for (window.buffers[0..window.buffer_count], 0..) |buffer, buffer_index| {
-                    if (sender != buffer) continue;
-                    // the renderer's buffer indices are the replacement's
-                    // already, and a release point stands in for a release
-                    if (window.replacement != null or window.syncobj_surface != .null) {
-                        try reader.discardAll(size -| 8);
-                        return null;
-                    }
-                    return switch (opcode) {
-                        wl.buffer.event.release => .{ .buffer_released = .{
-                            .window = id,
-                            .index = @intCast(buffer_index),
-                        } },
-                        else => unexpected(err, sender, opcode),
-                    };
-                }
-                if (sender == window.xdg_surface) switch (opcode) {
+                },
+                .buffer => |image| return c.bufferEvent(err, reader, sender, opcode, size, id, image),
+                .xdg_surface => switch (opcode) {
                     wl.xdg_surface.event.configure => {
                         try wl.xdg_surface.ack_configure(
                             writer,
@@ -658,8 +745,8 @@ pub fn Connection(comptime config: display.Config) type {
                         return .{ .resize = .{ .window = id, .size = window.size } };
                     },
                     else => return unexpected(err, sender, opcode),
-                };
-                if (sender == window.xdg_toplevel) switch (opcode) {
+                },
+                .xdg_toplevel => switch (opcode) {
                     wl.xdg_toplevel.event.configure => {
                         const width: i32 = @bitCast(try takeU32(reader));
                         const height: i32 = @bitCast(try takeU32(reader));
@@ -681,15 +768,40 @@ pub fn Connection(comptime config: display.Config) type {
                     },
                     wl.xdg_toplevel.event.close => return .{ .close = id },
                     else => return unexpected(err, sender, opcode),
-                };
+                },
             }
-            return unexpected(err, sender, opcode);
+        }
+
+        fn bufferEvent(
+            c: *Self,
+            err: *display.EventError,
+            reader: *std.Io.Reader,
+            sender: wl.object,
+            opcode: u16,
+            size: u32,
+            id: config.WindowId,
+            image: u8,
+        ) Errors!?display.configure(config).Event {
+            const window = &c.windows[@backingInt(id)].?;
+            // the renderer's buffer indices are the replacement's already,
+            // and a release point stands in for a release
+            if (window.replacement != null or window.syncobj_surface != .null) {
+                try reader.discardAll(size -| 8);
+                return null;
+            }
+            return switch (opcode) {
+                wl.buffer.event.release => .{ .buffer_released = .{
+                    .window = id,
+                    .index = image,
+                } },
+                else => unexpected(err, sender, opcode),
+            };
         }
 
         pub fn writePresentationFeedback(c: *Self, id: config.WindowId) error{WriteFailed}!void {
             const window = &c.windows[@backingInt(id)].?;
             if (window.feedback != .null) return;
-            window.feedback = c.newId();
+            window.feedback = c.newWindowId(id, .feedback);
             if (c.presentation == .null) {
                 return wl.surface.frame(
                     &c.stream_writer.interface,
@@ -712,11 +824,11 @@ pub fn Connection(comptime config: display.Config) type {
         ) error{WriteFailed}!?display.WindowBuffers {
             c.checkImages(&images);
             const window = &c.windows[@backingInt(id)].?;
-            if (window.deleting != 0 or paramsPending(window)) {
+            if (window.deleting != 0 or window.params_pending != 0) {
                 window.replacement = images;
                 // with params pending, the sync comes once they're answered
                 if (window.deleting != 0 and window.delete_sync == .null) {
-                    window.delete_sync = c.newId();
+                    window.delete_sync = c.newWindowId(id, .delete_sync);
                     try wl.display.sync(&c.stream_writer.interface, .display, window.delete_sync);
                 }
                 return null;
@@ -733,16 +845,11 @@ pub fn Connection(comptime config: display.Config) type {
         ) error{WriteFailed}!?display.WindowBuffers {
             try c.replaceBuffers(id, images);
             const window = &c.windows[@backingInt(id)].?;
-            if (paramsPending(window)) {
+            if (window.params_pending != 0) {
                 window.give_buffers = true;
                 return null;
             }
-            return windowBuffers(window);
-        }
-
-        fn paramsPending(window: *const Window) bool {
-            for (window.params) |params| if (params != .null) return true;
-            return false;
+            return c.windowBuffers(id);
         }
 
         /// Once every params of the window is answered: its buffers, or that
@@ -752,11 +859,11 @@ pub fn Connection(comptime config: display.Config) type {
             id: config.WindowId,
             window: *Window,
         ) error{WriteFailed}!?display.configure(config).Event {
-            if (paramsPending(window)) return null;
+            if (window.params_pending != 0) return null;
             // newer images, made once the params' ids are deleted
             if (window.replacement != null) {
                 if (window.delete_sync == .null) {
-                    window.delete_sync = c.newId();
+                    window.delete_sync = c.newWindowId(id, .delete_sync);
                     const writer = &c.stream_writer.interface;
                     try wl.display.sync(writer, .display, window.delete_sync);
                     try writer.flush();
@@ -765,11 +872,11 @@ pub fn Connection(comptime config: display.Config) type {
             }
             if (!window.give_buffers) return null;
             window.give_buffers = false;
-            const buffers = window.buffers[0..window.buffer_count];
+            const buffers = c.windowSlice(c.buffers, id)[0..window.buffer_count];
             if (std.mem.indexOfScalar(wl.object, buffers, .null) != null) {
                 return .{ .window_buffers_refused = id };
             }
-            return .{ .window_buffers = .{ .window = id, .buffers = windowBuffers(window) } };
+            return .{ .window_buffers = .{ .window = id, .buffers = c.windowBuffers(id) } };
         }
 
         /// Here rather than where the images are used, which can be after
@@ -796,18 +903,19 @@ pub fn Connection(comptime config: display.Config) type {
                     break :count dmabuf.fds.len;
                 },
             };
-            if (count > display.max_window_images) std.debug.panic(
-                "{d} images for a window, at most {d}",
-                .{ count, display.max_window_images },
+            if (count == 0 or count > c.max_window_images) std.debug.panic(
+                "{d} images for a window, which takes 1 to {d}",
+                .{ count, c.max_window_images },
             );
         }
 
-        fn windowBuffers(window: *const Window) display.WindowBuffers {
+        fn windowBuffers(c: *const Self, id: config.WindowId) display.WindowBuffers {
+            const window = &c.windows[@backingInt(id)].?;
             return .{
-                .ids = @ptrCast(window.buffers[0..window.buffer_count]),
+                .ids = @ptrCast(c.windowSlice(c.buffers, id)[0..window.buffer_count]),
                 .explicit_sync = if (window.syncobj_surface == .null) null else .{
                     .surface = @backingInt(window.syncobj_surface),
-                    .timelines = @ptrCast(window.timelines[0..window.buffer_count]),
+                    .timelines = @ptrCast(c.windowSlice(c.timelines, id)[0..window.buffer_count]),
                 },
             };
         }
@@ -824,7 +932,7 @@ pub fn Connection(comptime config: display.Config) type {
                 .{@backingInt(id)},
             );
             const writer = &c.stream_writer.interface;
-            try wl.surface.attach(writer, window.surface, window.buffers[index], 0, 0);
+            try wl.surface.attach(writer, window.surface, c.windowSlice(c.buffers, id)[index], 0, 0);
             try wl.surface.damage(writer, window.surface, 0, 0, window.buffer_size.width, window.buffer_size.height);
             try wl.surface.commit(writer, window.surface);
         }
@@ -837,9 +945,9 @@ pub fn Connection(comptime config: display.Config) type {
             window.replacement = null;
             window.give_buffers = false;
             if (window.feedback == .null) return;
-            const slot = std.mem.indexOfScalar(wl.object, &window.forgotten, .null) orelse
-                return error.ForgottenFeedbacksFull;
-            window.forgotten[slot] = window.feedback;
+            if (window.forgotten_count == c.max_forgotten_feedbacks) return error.ForgottenFeedbacksFull;
+            window.forgotten_count += 1;
+            c.ownerSlot(window.feedback).?.*.?.window.object = .forgotten;
             window.feedback = .null;
         }
 
@@ -849,9 +957,13 @@ pub fn Connection(comptime config: display.Config) type {
             images: *const display.WindowImages,
         ) error{WriteFailed}!void {
             const window = &c.windows[@backingInt(id)].?;
+            if (window.params_pending != 0) std.debug.panic(
+                "window {d} replaced its buffers with params pending",
+                .{@backingInt(id)},
+            );
             const writer = &c.stream_writer.interface;
             var stale_count: usize = 0;
-            for (window.buffers[0..window.buffer_count]) |buffer| {
+            for (c.windowSlice(c.buffers, id)[0..window.buffer_count]) |buffer| {
                 // a dma-buf image the compositor failed
                 if (buffer == .null) continue;
                 try wl.buffer.destroy(writer, buffer);
@@ -860,7 +972,7 @@ pub fn Connection(comptime config: display.Config) type {
                 if (@backingInt(buffer) < server_id_start) {
                     c.addDestroyed(buffer, id);
                 } else {
-                    window.stale_buffers[stale_count] = buffer;
+                    c.madeSlot(buffer).?.*.?.image = null;
                     stale_count += 1;
                 }
             }
@@ -870,11 +982,11 @@ pub fn Connection(comptime config: display.Config) type {
                     "window {d} destroyed dma-buf buffers before its last ones' sync",
                     .{@backingInt(id)},
                 );
-                window.stale_sync = c.newId();
+                window.stale_sync = c.newWindowId(id, .stale_sync);
                 try wl.display.sync(writer, .display, window.stale_sync);
             }
             if (window.syncobj_surface != .null) {
-                for (window.timelines[0..window.buffer_count]) |timeline| {
+                for (c.windowSlice(c.timelines, id)[0..window.buffer_count]) |timeline| {
                     try wl.linux_drm_syncobj_timeline.destroy(writer, timeline);
                     c.addDestroyed(timeline, id);
                 }
@@ -894,6 +1006,7 @@ pub fn Connection(comptime config: display.Config) type {
             switch (images.memory) {
                 .shm => |*shm| try c.writeShmBuffers(id, window, images.width, images.height, shm),
                 .dmabuf => |*dmabuf| try c.writeDmabufBuffers(
+                    id,
                     window,
                     images.width,
                     images.height,
@@ -906,16 +1019,46 @@ pub fn Connection(comptime config: display.Config) type {
         }
 
         fn addDestroyed(c: *Self, object: wl.object, window: config.WindowId) void {
-            c.destroyed[c.destroyed_count] = .{ .object = object, .window = window };
-            c.destroyed_count += 1;
+            c.ownerSlot(object).?.* = .{ .window = .{ .window = window, .object = .destroyed } };
             c.windows[@backingInt(window)].?.deleting += 1;
         }
 
-        fn destroyedIndex(c: *const Self, object: wl.object) ?usize {
-            for (c.destroyed[0..c.destroyed_count], 0..) |destroyed, index| {
-                if (destroyed.object == object) return index;
-            }
-            return null;
+        fn initStorage(c: *Self) void {
+            @memset(c.windows, null);
+            @memset(c.owners, null);
+            @memset(c.made, null);
+        }
+
+        /// The window's part of one of the per-image slices.
+        fn windowSlice(c: *const Self, slice: []wl.object, id: config.WindowId) []wl.object {
+            return slice[@as(usize, @backingInt(id)) * c.max_window_images ..][0..c.max_window_images];
+        }
+
+        /// Null for an id past every id this library makes.
+        fn ownerSlot(c: *const Self, object: wl.object) ?*?Owner {
+            const index = @backingInt(object);
+            return if (index < c.owners.len) &c.owners[index] else null;
+        }
+
+        /// Null for an id past every buffer the compositor can have made.
+        fn madeSlot(c: *const Self, object: wl.object) ?*?Made {
+            const index = @backingInt(object) -% server_id_start;
+            return if (index < c.made.len) &c.made[index] else null;
+        }
+
+        /// A new id for one of the window's objects.
+        fn newWindowId(
+            c: *Self,
+            id: config.WindowId,
+            object: @FieldType(WindowObject, "object"),
+        ) wl.object {
+            return c.newOwnedId(.{ .window = .{ .window = id, .object = object } });
+        }
+
+        fn newOwnedId(c: *Self, owner: Owner) wl.object {
+            const new = c.newId();
+            c.ownerSlot(new).?.* = owner;
+            return new;
         }
 
         fn writeShmBuffers(
@@ -948,8 +1091,8 @@ pub fn Connection(comptime config: display.Config) type {
                     return error.WriteFailed;
                 },
             };
-            for (images.offsets, window.buffers[0..images.offsets.len]) |offset, *buffer| {
-                buffer.* = c.newId();
+            for (images.offsets, c.windowSlice(c.buffers, id)[0..images.offsets.len], 0..) |offset, *buffer, image| {
+                buffer.* = c.newWindowId(id, .{ .buffer = @intCast(image) });
                 try wl.shm_pool.create_buffer(
                     writer,
                     pool,
@@ -969,6 +1112,7 @@ pub fn Connection(comptime config: display.Config) type {
 
         fn writeDmabufBuffers(
             c: *Self,
+            id: config.WindowId,
             window: *Window,
             width: u16,
             height: u16,
@@ -980,10 +1124,10 @@ pub fn Connection(comptime config: display.Config) type {
                 images.modifiers,
                 images.offsets,
                 images.strides,
-                window.buffers[0..images.fds.len],
-                window.params[0..images.fds.len],
-            ) |fd, modifier, offset, stride, *buffer, *params_slot| {
-                const params = c.newId();
+                c.windowSlice(c.buffers, id)[0..images.fds.len],
+                0..,
+            ) |fd, modifier, offset, stride, *buffer, image| {
+                const params = c.newWindowId(id, .{ .params = @intCast(image) });
                 try wl.linux_dmabuf.create_params(writer, c.linux_dmabuf, params);
                 // the fd goes in a sendmsg of its own, after what's written
                 try writer.flush();
@@ -1017,11 +1161,11 @@ pub fn Connection(comptime config: display.Config) type {
                     0,
                 );
                 buffer.* = .null;
-                params_slot.* = params;
             }
+            window.params_pending = @intCast(images.fds.len);
             window.buffer_count = @intCast(images.fds.len);
             if (images.timelines.len == 0) return;
-            for (images.timelines, window.timelines[0..images.timelines.len]) |fd, *timeline| {
+            for (images.timelines, c.windowSlice(c.timelines, id)[0..images.timelines.len]) |fd, *timeline| {
                 timeline.* = c.newId();
                 // the fd goes in a sendmsg of its own, after what's written
                 try writer.flush();
@@ -1054,7 +1198,11 @@ pub fn Connection(comptime config: display.Config) type {
         fn newId(c: *Self) wl.object {
             var pool = c.idPool();
             defer c.saveIdPool(pool);
-            return pool.new();
+            const new = pool.new();
+            if (@backingInt(new) >= c.owners.len) {
+                std.debug.panic("objectCount is missing an object, id {}", .{@backingInt(new)});
+            }
+            return new;
         }
 
         fn deleteId(c: *Self, id: wl.object) void {
@@ -1083,6 +1231,11 @@ pub fn Connection(comptime config: display.Config) type {
 }
 
 const dialog_config: display.Config = .{ .WindowId = enum { error_dialog } };
+const dialog_counts: display.Counts = .{
+    .windows = 1,
+    .max_window_images = 1,
+    .max_forgotten_feedbacks = 0,
+};
 const DialogConnection = Connection(dialog_config);
 const DialogEvent = display.configure(dialog_config).Event;
 
@@ -1096,7 +1249,7 @@ pub fn errorDialog(
     var write_buffer: [display.write_buffer_size]u8 = undefined;
     var stream_reader = display.initReader(&read_buffer);
     var stream_writer = display.initWriter(&write_buffer);
-    var arrays: DialogConnection.Arrays(1) = undefined;
+    var arrays: DialogConnection.Arrays(dialog_counts) = undefined;
     var c = blk: {
         var connect_err: display.ConnectError = undefined;
         break :blk DialogConnection.connect(
@@ -1105,6 +1258,7 @@ pub fn errorDialog(
             io,
             &stream_reader,
             &stream_writer,
+            dialog_counts,
             arrays.storage(),
         ) catch {
             err.* = .{ .connect = connect_err };
@@ -1322,19 +1476,23 @@ const server_id_start = 0xff000000;
 /// Keeps the error dialog's own problems apart from the error it reports.
 const dialog_log = std.log.scoped(.error_dialog);
 
-test "a feedback for a restarted renderer's frame is ignored" {
-    const Test = Connection(.{ .WindowId = enum { only } });
-    // the requests, which nothing reads
-    var write_buffer: [256]u8 = undefined;
-    var stream_writer: std.Io.net.Stream.Writer = undefined;
-    stream_writer.interface = .fixed(&write_buffer);
-    var stream_reader: std.Io.net.Stream.Reader = undefined;
-    var arrays: Test.Arrays(1) = undefined;
-    var c: Test = .{
-        .io = undefined,
-        .stream = undefined,
-        .stream_reader = &stream_reader,
-        .stream_writer = &stream_writer,
+const TestConnection = Connection(.{ .WindowId = enum { only } });
+const test_counts: display.Counts = .{ .windows = 1, .max_window_images = 2, .max_forgotten_feedbacks = 1 };
+
+/// A connection past .ready, with one window, whose requests go to
+/// stream_writer's buffer and stream, and whose events come from
+/// stream_reader's.
+fn testConnection(
+    arrays: *TestConnection.Arrays(test_counts),
+    stream: std.Io.net.Stream,
+    stream_reader: *std.Io.net.Stream.Reader,
+    stream_writer: *std.Io.net.Stream.Writer,
+) error{WriteFailed}!TestConnection {
+    var c: TestConnection = .{
+        .io = std.testing.io,
+        .stream = stream,
+        .stream_reader = stream_reader,
+        .stream_writer = stream_writer,
         .id_next = 10,
         .id_recycle_stack = &arrays.id_recycle_stack,
         .id_recycle_count = 0,
@@ -1352,16 +1510,31 @@ test "a feedback for a restarted renderer's frame is ignored" {
         .xdg_wm_base = @fromBackingInt(3),
         .shm = @fromBackingInt(4),
         .presentation = @fromBackingInt(5),
-        .linux_dmabuf = .null,
+        .linux_dmabuf = @fromBackingInt(6),
         .feedback_linux_dmabuf = .null,
         .feedback = .null,
-        .syncobj_manager = .null,
+        .syncobj_manager = @fromBackingInt(7),
+        .max_window_images = test_counts.max_window_images,
+        .max_forgotten_feedbacks = test_counts.max_forgotten_feedbacks,
         .windows = &arrays.windows,
-        .destroyed = &arrays.destroyed,
-        .destroyed_count = 0,
+        .buffers = &arrays.buffers,
+        .timelines = &arrays.timelines,
+        .owners = &arrays.owners,
+        .made = &arrays.made,
     };
-    @memset(c.windows, null);
+    c.initStorage();
     try c.writeCreateWindow(.only, .{ .width = 1, .height = 1 });
+    return c;
+}
+
+test "a feedback for a restarted renderer's frame is ignored" {
+    // the requests, which nothing reads
+    var write_buffer: [256]u8 = undefined;
+    var stream_writer: std.Io.net.Stream.Writer = undefined;
+    stream_writer.interface = .fixed(&write_buffer);
+    var stream_reader: std.Io.net.Stream.Reader = undefined;
+    var arrays: TestConnection.Arrays(test_counts) = undefined;
+    var c = try testConnection(&arrays, undefined, &stream_reader, &stream_writer);
     // the killed renderer's frame's feedback, then the new renderer's
     try c.writePresentationFeedback(.only);
     const old = c.windows[0].?.feedback;
@@ -1382,8 +1555,12 @@ test "a feedback for a restarted renderer's frame is ignored" {
     // the shown event was the new feedback's
     try std.testing.expectEqual(0, stream_reader.interface.bufferedLen());
     // and the old feedback's slot is free again
-    const forgotten = &c.windows[0].?.forgotten;
-    try std.testing.expectEqual(null, std.mem.indexOfNone(wl.object, forgotten, &.{.null}));
+    try std.testing.expectEqual(0, c.windows[0].?.forgotten_count);
+    // past max_forgotten_feedbacks
+    try c.writePresentationFeedback(.only);
+    try c.forgetRenderer(.only);
+    try c.writePresentationFeedback(.only);
+    try std.testing.expectError(error.ForgottenFeedbacksFull, c.forgetRenderer(.only));
 }
 
 const std = @import("std");
@@ -1391,3 +1568,112 @@ const linux = @import("linux");
 const wl = @import("wl");
 const display = @import("display.zig");
 const fixed6x13 = @import("fixed6x13.zig");
+
+test "images given while dma-buf params are pending wait for their answers" {
+    // the requests: the fds go to the socket, the rest to the buffer
+    var sockets: [2]std.os.linux.fd_t = undefined;
+    try std.testing.expectEqual(0, std.os.linux.socketpair(std.os.linux.AF.UNIX, std.os.linux.SOCK.STREAM, 0, &sockets));
+    defer for (sockets) |socket| linux.close(.socket, socket);
+    var write_buffer: [4096]u8 = undefined;
+    var stream_writer: std.Io.net.Stream.Writer = undefined;
+    stream_writer.interface = .fixed(&write_buffer);
+    var stream_reader: std.Io.net.Stream.Reader = undefined;
+    var arrays: TestConnection.Arrays(test_counts) = undefined;
+    var c = try testConnection(
+        &arrays,
+        .{ .socket = .{ .handle = sockets[0], .address = undefined } },
+        &stream_reader,
+        &stream_writer,
+    );
+    const window = &c.windows[0].?;
+    const fds = [2]std.os.linux.fd_t{ sockets[1], sockets[1] };
+    const Images = struct {
+        fn dmabuf(images_fds: *const [2]std.os.linux.fd_t, width: u16) display.WindowImages {
+            return .{ .width = width, .height = 1, .memory = .{ .dmabuf = .{
+                .fds = images_fds,
+                .modifiers = &.{ 0, 0 },
+                .offsets = &.{ 0, 0 },
+                .strides = &.{ 4, 4 },
+                .timelines = images_fds,
+            } } };
+        }
+
+        fn params(connection: *const TestConnection) [2]u32 {
+            var ids: [2]u32 = undefined;
+            for (connection.owners, 0..) |owner, id| {
+                const object = (owner orelse continue).window;
+                switch (object.object) {
+                    .params => |image| ids[image] = @intCast(id),
+                    else => {},
+                }
+            }
+            return ids;
+        }
+    };
+    const display_id = @backingInt(wl.object.display);
+    const created: u32 = 12 << 16 | wl.linux_buffer_params.event.created;
+    const done: u32 = 12 << 16 | wl.callback.event.done;
+    const delete_id: u32 = 12 << 16 | wl.display.event.delete_id;
+    var err: display.EventError = undefined;
+
+    // the window's first buffers
+    try std.testing.expectEqual(null, try c.writeWindowBuffers(.only, Images.dmabuf(&fds, 100)));
+    const first_params = Images.params(&c);
+    var first = [_]u32{
+        first_params[0], created,   0xff000000,
+        first_params[1], created,   0xff000001,
+        display_id,      delete_id, first_params[0],
+        display_id,      delete_id, first_params[1],
+    };
+    stream_reader.interface = .fixed(std.mem.sliceAsBytes(&first));
+    _ = (try c.handleBufferedEvents(&err) orelse return error.TestNoEvent).window_buffers;
+    try std.testing.expectEqual(null, try c.handleBufferedEvents(&err));
+    const first_timelines: [2]u32 = @bitCast(arrays.timelines);
+
+    // a resize, and another before the compositor answers the first's
+    // params, after it deleted the old timelines' ids
+    try std.testing.expectEqual(null, try c.writeWindowBuffers(.only, Images.dmabuf(&fds, 200)));
+    const second_params = Images.params(&c);
+    const first_stale_sync = @backingInt(window.stale_sync);
+    try std.testing.expectEqual(null, try c.writeWindowBuffers(.only, Images.dmabuf(&fds, 300)));
+    var second = [_]u32{
+        first_stale_sync, done,      0,
+        display_id,       delete_id, first_stale_sync,
+        display_id,       delete_id, first_timelines[0],
+        display_id,       delete_id, first_timelines[1],
+        second_params[0], created,   0xff000000,
+        second_params[1], created,   0xff000001,
+    };
+    stream_reader.interface = .fixed(std.mem.sliceAsBytes(&second));
+    try std.testing.expectEqual(null, try c.handleBufferedEvents(&err));
+    try std.testing.expect(window.replacement != null);
+
+    // the second params' ids are deleted, so the third images' buffers are
+    // made
+    const second_timelines: [2]u32 = @bitCast(arrays.timelines);
+    const delete_sync = @backingInt(window.delete_sync);
+    var third = [_]u32{
+        delete_sync, done,      0,
+        display_id,  delete_id, delete_sync,
+        display_id,  delete_id, second_params[0],
+        display_id,  delete_id, second_params[1],
+    };
+    stream_reader.interface = .fixed(std.mem.sliceAsBytes(&third));
+    try std.testing.expectEqual(null, try c.handleBufferedEvents(&err));
+    try std.testing.expectEqual(null, window.replacement);
+    try std.testing.expectEqual(300, window.buffer_size.width);
+    const third_params = Images.params(&c);
+    const second_stale_sync = @backingInt(window.stale_sync);
+    var fourth = [_]u32{
+        second_stale_sync, done,      0,
+        display_id,        delete_id, second_stale_sync,
+        display_id,        delete_id, second_timelines[0],
+        display_id,        delete_id, second_timelines[1],
+        third_params[0],   created,   0xff000000,
+        third_params[1],   created,   0xff000001,
+    };
+    stream_reader.interface = .fixed(std.mem.sliceAsBytes(&fourth));
+    const buffers = (try c.handleBufferedEvents(&err) orelse return error.TestNoEvent).window_buffers;
+    try std.testing.expectEqualSlices(u32, &.{ 0xff000000, 0xff000001 }, buffers.buffers.ids);
+    try std.testing.expectEqual(null, try c.handleBufferedEvents(&err));
+}
