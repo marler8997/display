@@ -158,6 +158,16 @@ pub fn Connection(comptime config: display.Config) type {
             },
         };
 
+        /// Whether the app has images newer than the window's buffers.
+        const NewerImages = enum {
+            none,
+            /// writeWindowBuffers took them while the window couldn't make
+            /// buffers.
+            waiting,
+            /// A .window_images_wanted asked the app for them again.
+            asked,
+        };
+
         pub const Made = struct {
             window: config.WindowId,
             /// The image, or null once the window destroyed the buffer.
@@ -177,8 +187,8 @@ pub fn Connection(comptime config: display.Config) type {
             configured: bool,
             buffer_count: u8,
             /// The dma-buf images whose params the compositor hasn't answered
-            /// with a buffer or a failure. Until it answers every one, new
-            /// images wait in replacement.
+            /// with a buffer or a failure. Until it answers every one,
+            /// writeWindowBuffers makes no buffers.
             params_pending: u8,
             /// Whether the renderer gets the answered buffers, in a
             /// .window_buffers or .window_buffers_refused, which
@@ -190,12 +200,12 @@ pub fn Connection(comptime config: display.Config) type {
             syncobj_surface: wl.object,
             buffer_size: display.WindowSize,
             /// Objects of the window's old buffers whose ids aren't deleted
-            /// yet. Until they are, new images wait in replacement, so a
+            /// yet. Until they are, writeWindowBuffers makes no buffers, so a
             /// window never has more than two sets of buffers.
             deleting: u16,
-            replacement: ?display.WindowImages,
+            newer_images: NewerImages,
             /// The compositor queues delete_id events until it sends another
-            /// event, so a sync's done brings the ones replacement waits for.
+            /// event, so a sync's done brings the ones newer images wait for.
             delete_sync: wl.object,
             /// The frame in flight's presentation feedback, or frame callback.
             feedback: wl.object,
@@ -332,7 +342,7 @@ pub fn Connection(comptime config: display.Config) type {
                 .syncobj_surface = .null,
                 .buffer_size = undefined,
                 .deleting = 0,
-                .replacement = null,
+                .newer_images = .none,
                 .delete_sync = .null,
                 .feedback = .null,
                 .forgotten_count = 0,
@@ -449,12 +459,11 @@ pub fn Connection(comptime config: display.Config) type {
                     owner_slot.* = null;
                     c.deleteId(id);
                     if (object.object != .destroyed) return null;
-                    // with params pending, their answers make it
+                    // with params pending, their answers ask for it
                     if (window.deleting != 0 or window.params_pending != 0) return null;
-                    const images = window.replacement orelse return null;
-                    window.replacement = null;
-                    const buffers = try c.makeBuffers(window_id, &images) orelse return null;
-                    return .{ .window_buffers = .{ .window = window_id, .buffers = buffers } };
+                    if (window.newer_images != .waiting) return null;
+                    window.newer_images = .asked;
+                    return .{ .window_images_wanted = window_id };
                 },
                 else => return unexpected(err, sender, opcode),
             };
@@ -643,7 +652,7 @@ pub fn Connection(comptime config: display.Config) type {
                     // buffers destroyed after the sync, whose delete_ids the
                     // compositor can still be holding, until it sends another
                     // event
-                    if (window.replacement != null) {
+                    if (window.newer_images == .waiting) {
                         window.delete_sync = c.newWindowId(id, .delete_sync);
                         try wl.display.sync(writer, .display, window.delete_sync);
                         try writer.flush();
@@ -783,9 +792,9 @@ pub fn Connection(comptime config: display.Config) type {
             image: u8,
         ) Errors!?display.configure(config).Event {
             const window = &c.windows[@backingInt(id)].?;
-            // the renderer's buffer indices are the replacement's already,
+            // the renderer's buffer indices are the newer images' already,
             // and a release point stands in for a release
-            if (window.replacement != null or window.syncobj_surface != .null) {
+            if (window.newer_images != .none or window.syncobj_surface != .null) {
                 try reader.discardAll(size -| 8);
                 return null;
             }
@@ -825,7 +834,9 @@ pub fn Connection(comptime config: display.Config) type {
             c.checkImages(&images);
             const window = &c.windows[@backingInt(id)].?;
             if (window.deleting != 0 or window.params_pending != 0) {
-                window.replacement = images;
+                window.newer_images = .waiting;
+                // the renderer has given up the older images' buffers
+                window.give_buffers = false;
                 // with params pending, the sync comes once they're answered
                 if (window.deleting != 0 and window.delete_sync == .null) {
                     window.delete_sync = c.newWindowId(id, .delete_sync);
@@ -833,6 +844,7 @@ pub fn Connection(comptime config: display.Config) type {
                 }
                 return null;
             }
+            window.newer_images = .none;
             return c.makeBuffers(id, &images);
         }
 
@@ -860,8 +872,8 @@ pub fn Connection(comptime config: display.Config) type {
             window: *Window,
         ) error{WriteFailed}!?display.configure(config).Event {
             if (window.params_pending != 0) return null;
-            // newer images, made once the params' ids are deleted
-            if (window.replacement != null) {
+            // newer images, asked for once the params' ids are deleted
+            if (window.newer_images == .waiting) {
                 if (window.delete_sync == .null) {
                     window.delete_sync = c.newWindowId(id, .delete_sync);
                     const writer = &c.stream_writer.interface;
@@ -942,7 +954,7 @@ pub fn Connection(comptime config: display.Config) type {
             id: config.WindowId,
         ) error{ForgottenFeedbacksFull}!void {
             const window = &c.windows[@backingInt(id)].?;
-            window.replacement = null;
+            window.newer_images = .none;
             window.give_buffers = false;
             if (window.feedback == .null) return;
             if (window.forgotten_count == c.max_forgotten_feedbacks) return error.ForgottenFeedbacksFull;
@@ -1325,8 +1337,10 @@ fn showDialog(
                 try commitDialog(writer, surface, buffer, size);
             }
         },
-        .window_buffers => |window_buffers| {
-            try commitDialog(writer, surface, window_buffers.buffers.ids[0], size);
+        .window_images_wanted => {
+            if (try writeDialogBuffer(err, c, &memfd, size, message)) |buffer| {
+                try commitDialog(writer, surface, buffer, size);
+            }
         },
         .close => return,
         else => |event| dialog_log.debug("discarding the {t} event", .{event}),
@@ -1360,7 +1374,7 @@ const DialogMemfd = struct {
 };
 
 /// Draws the message at size into the memfd and makes its buffer, or
-/// returns null if a .window_buffers event will give it.
+/// returns null if a .window_images_wanted event will ask again.
 fn writeDialogBuffer(
     err: *display.ErrorDialogError,
     c: *DialogConnection,
@@ -1646,10 +1660,10 @@ test "images given while dma-buf params are pending wait for their answers" {
     };
     stream_reader.interface = .fixed(std.mem.sliceAsBytes(&second));
     try std.testing.expectEqual(null, try c.handleBufferedEvents(&err));
-    try std.testing.expect(window.replacement != null);
+    try std.testing.expectEqual(.waiting, window.newer_images);
 
-    // the second params' ids are deleted, so the third images' buffers are
-    // made
+    // the second params' ids are deleted, so the window asks for the third
+    // images again, and makes nothing of the ones it was given
     const second_timelines: [2]u32 = @bitCast(arrays.timelines);
     const delete_sync = @backingInt(window.delete_sync);
     var third = [_]u32{
@@ -1659,8 +1673,12 @@ test "images given while dma-buf params are pending wait for their answers" {
         display_id,  delete_id, second_params[1],
     };
     stream_reader.interface = .fixed(std.mem.sliceAsBytes(&third));
+    const wanted = try c.handleBufferedEvents(&err) orelse return error.TestNoEvent;
+    try std.testing.expectEqual(.only, wanted.window_images_wanted);
     try std.testing.expectEqual(null, try c.handleBufferedEvents(&err));
-    try std.testing.expectEqual(null, window.replacement);
+    try std.testing.expectEqual(200, window.buffer_size.width);
+    try std.testing.expectEqual(null, try c.writeWindowBuffers(.only, Images.dmabuf(&fds, 300)));
+    try std.testing.expectEqual(.none, window.newer_images);
     try std.testing.expectEqual(300, window.buffer_size.width);
     const third_params = Images.params(&c);
     const second_stale_sync = @backingInt(window.stale_sync);

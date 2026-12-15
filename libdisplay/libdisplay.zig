@@ -392,6 +392,10 @@ fn eventToC(event: *const Configured.Event, result: *c.struct_display_event) voi
             result.unnamed_0.window_buffers.window = @backingInt(new.window);
             buffersToC(&new.buffers, &result.unnamed_0.window_buffers.buffers);
         },
+        .window_images_wanted => |window| {
+            result.kind = c.DISPLAY_EVENT_WINDOW_IMAGES_WANTED;
+            result.unnamed_0.window_images_wanted = @backingInt(window);
+        },
         .window_buffers_refused => |window| {
             result.kind = c.DISPLAY_EVENT_WINDOW_BUFFERS_REFUSED;
             result.unnamed_0.window_buffers_refused = @backingInt(window);

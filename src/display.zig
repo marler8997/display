@@ -204,21 +204,18 @@ pub fn configure(config: Config) type {
 
             /// Makes a buffer from each of the images, the window's frames
             /// for writePresent, and destroys the window's old ones. Returns
-            /// the new buffers. On Wayland, if
-            /// the ids of the window's last old buffers aren't deleted yet,
-            /// it returns null and does that once they are, with the images
-            /// from its last call, reported by a .window_buffers event. For
-            /// dma-buf images it always returns null: the compositor makes
-            /// their buffers, reported by a .window_buffers event, or fails
-            /// to, reported by a .window_buffers_refused event.
-            /// Either way it sends their requests before it gives their ids,
-            /// which a renderer can use at once. X11 takes shm images only,
-            /// with a stride of 4 bytes per pixel. Call it only with no
-            /// frame in flight. The images' slices and fds must stay valid
-            /// until it returns buffers, the .window_buffers or
-            /// .window_buffers_refused event, forgetRenderer, or the window's
-            /// next writeWindowBuffers. The returned buffers' slices are valid
-            /// until the window's next writeWindowBuffers.
+            /// the new buffers. On Wayland, if the ids of the window's last
+            /// old buffers aren't deleted yet, it makes nothing and returns
+            /// null, and a .window_images_wanted event asks for the images
+            /// again once they are. For dma-buf images it returns null: the
+            /// compositor makes their buffers, reported by a .window_buffers
+            /// event, or fails to, reported by a .window_buffers_refused
+            /// event. Either way it sends their requests before it gives
+            /// their ids, which a renderer can use at once. X11 takes shm
+            /// images only, with a stride of 4 bytes per pixel. Call it only
+            /// with no frame in flight. The images' slices and fds need only
+            /// be valid during the call. The returned buffers' slices are
+            /// valid until the window's next writeWindowBuffers.
             pub fn writeWindowBuffers(
                 c: *Connection,
                 id: config.WindowId,
@@ -247,16 +244,15 @@ pub fn configure(config: Config) type {
             }
 
             /// Wayland, after the window's renderer stopped presenting into it,
-            /// detached or exited: drops the images writeWindowBuffers hasn't
-            /// made buffers from yet, since detaching the window closes them,
-            /// and the presentation feedback still waiting, which answers the
-            /// renderer's last commit if it made one before it exited, and
-            /// whose answer isn't reported. The compositor answers a forgotten
-            /// one by the next commit that's shown, or never while the window
-            /// is hidden, so it fails once max_forgotten_feedbacks are waiting:
-            /// the renderer restarted that many times in a row with no frame
-            /// shown. X11 needs nothing: connectRenderer tells renderers'
-            /// presents apart.
+            /// detached or exited: cancels the .window_images_wanted or
+            /// .window_buffers still to come, and the presentation feedback
+            /// still waiting, which answers the renderer's last commit if it
+            /// made one before it exited, and whose answer isn't reported. The
+            /// compositor answers a forgotten one by the next commit that's
+            /// shown, or never while the window is hidden, so it fails once
+            /// max_forgotten_feedbacks are waiting: the renderer restarted that
+            /// many times in a row with no frame shown. X11 needs nothing:
+            /// connectRenderer tells renderers' presents apart.
             pub fn forgetRenderer(
                 c: *Connection,
                 id: config.WindowId,
@@ -336,8 +332,12 @@ pub fn configure(config: Config) type {
             /// The display server is done reading one of the window's
             /// buffers. None comes for buffers with explicit sync.
             buffer_released: struct { window: config.WindowId, index: u32 },
-            /// Wayland: the buffers writeWindowBuffers made later.
+            /// Wayland: the buffers of the dma-buf images writeWindowBuffers took.
             window_buffers: struct { window: config.WindowId, buffers: display.WindowBuffers },
+            /// Wayland: the window can now make buffers of the images of the
+            /// last writeWindowBuffers call that made nothing, so the app
+            /// calls writeWindowBuffers with them again.
+            window_images_wanted: config.WindowId,
             /// Wayland: the compositor failed to make buffers of the dma-buf
             /// images writeWindowBuffers took, though it advertised their
             /// modifiers. The window has no buffers until a writeWindowBuffers

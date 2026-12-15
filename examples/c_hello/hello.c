@@ -54,8 +54,6 @@ struct frames {
     bool in_flight;
     bool busy[IMAGE_COUNT];
     bool dirty;
-    // Where each image starts, which display reads until it has the buffers.
-    uint32_t offsets[IMAGE_COUNT];
 };
 
 static uint32_t image_size(const struct frames *frames)
@@ -86,6 +84,8 @@ static void resize(struct frames *frames, struct display *display, uint16_t widt
         frames->memory = mmap(NULL, needed, PROT_READ | PROT_WRITE, MAP_SHARED, frames->memfd, 0);
         if (frames->memory == MAP_FAILED) die("mmap failed, errno %d", errno);
     }
+    uint32_t offsets[IMAGE_COUNT];
+    for (uint32_t i = 0; i < IMAGE_COUNT; i++) offsets[i] = i * image_size(frames);
     struct display_window_images images = {
         .width = width,
         .height = height,
@@ -95,10 +95,9 @@ static void resize(struct frames *frames, struct display *display, uint16_t widt
             .memfd = frames->memfd,
             .size = frames->memfd_size,
             .stride = (uint32_t)width * 4,
-            .offsets = frames->offsets,
+            .offsets = offsets,
         },
     };
-    for (uint32_t i = 0; i < IMAGE_COUNT; i++) frames->offsets[i] = i * image_size(frames);
     struct display_write_error err;
     struct display_window_buffers buffers;
     if (!display_write_window_buffers(display, &err, WINDOW_MAIN, &images, &frames->ready, &buffers)) {
@@ -175,8 +174,8 @@ int main(void)
             case DISPLAY_EVENT_RESIZE:
                 resize(&frames, display, event.resize.width, event.resize.height);
                 break;
-            case DISPLAY_EVENT_WINDOW_BUFFERS:
-                frames.ready = true;
+            case DISPLAY_EVENT_WINDOW_IMAGES_WANTED:
+                resize(&frames, display, frames.width, frames.height);
                 break;
             case DISPLAY_EVENT_BUFFER_RELEASED:
                 frames.busy[event.buffer_released.index] = false;
@@ -190,8 +189,9 @@ int main(void)
                 return 0;
             case DISPLAY_EVENT_X11_ERROR:
                 die("X11 error: %s", event.x11_error.message);
+            case DISPLAY_EVENT_WINDOW_BUFFERS:
             case DISPLAY_EVENT_WINDOW_BUFFERS_REFUSED:
-                die("a dma-buf refusal for a window of memfd images");
+                die("dma-buf buffers for a window of memfd images");
             case DISPLAY_EVENT_DMABUF_MODIFIER:
             case DISPLAY_EVENT_DMABUF_MAIN_DEVICE:
             case DISPLAY_EVENT_EXPLICIT_SYNC:

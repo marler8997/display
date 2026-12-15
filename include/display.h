@@ -133,9 +133,13 @@ enum display_event_kind {
     // The display server is done reading one of the window's buffers.  None
     // comes for buffers with explicit sync.
     DISPLAY_EVENT_BUFFER_RELEASED,
-    // Wayland: the buffers that display_write_window_buffers deferred now
-    // exist.
+    // Wayland: the buffers of the dma-buf images that
+    // display_write_window_buffers took now exist.
     DISPLAY_EVENT_WINDOW_BUFFERS,
+    // Wayland: the window can make buffers of the images that
+    // display_write_window_buffers last made none of, so the app calls
+    // display_write_window_buffers with them again.
+    DISPLAY_EVENT_WINDOW_IMAGES_WANTED,
     // Wayland: the compositor failed to make buffers of the dma-buf images
     // that display_write_window_buffers took, though it advertised their
     // modifiers.  The window has no buffers until a
@@ -208,6 +212,7 @@ struct display_event {
             uint32_t window;
             struct display_window_buffers buffers;
         } window_buffers;
+        uint32_t window_images_wanted;
         uint32_t window_buffers_refused;
         uint32_t close;
         uint32_t destroyed;
@@ -316,11 +321,11 @@ struct display_window_images {
 // with no frame in flight.
 //
 // Sets has_buffers to whether it filled buffers.  On Wayland, if the window's
-// old buffers aren't destroyed yet, it makes the new ones once they are, and
-// DISPLAY_EVENT_WINDOW_BUFFERS gives them.  The images' arrays and fds must
-// stay valid until then, DISPLAY_EVENT_WINDOW_BUFFERS_REFUSED,
-// display_forget_renderer, or the window's next
-// display_write_window_buffers.
+// old buffers aren't destroyed yet, it makes nothing, and
+// DISPLAY_EVENT_WINDOW_IMAGES_WANTED asks for the images again once they are.
+// Dma-buf images' buffers come with DISPLAY_EVENT_WINDOW_BUFFERS, or
+// DISPLAY_EVENT_WINDOW_BUFFERS_REFUSED.  The images' arrays and fds need only
+// be valid during the call.
 bool display_write_window_buffers(
     struct display *display,
     struct display_write_error *err,
@@ -346,9 +351,9 @@ bool display_write_present(
     uint32_t window,
     uint32_t index);
 
-// Wayland, after the window's renderer stopped presenting into it: forgets
-// the images that display_write_window_buffers hasn't made buffers from yet,
-// and the presentation feedback still waiting.  Returns false if the window
+// Wayland, after the window's renderer stopped presenting into it: cancels
+// the DISPLAY_EVENT_WINDOW_IMAGES_WANTED or DISPLAY_EVENT_WINDOW_BUFFERS still
+// to come, and the presentation feedback still waiting.  Returns false if the window
 // already has display_config.max_forgotten_feedbacks waiting: the renderer
 // restarted that many times in a row with no frame shown.  X11 needs nothing.
 bool display_forget_renderer(struct display *display, uint32_t window);

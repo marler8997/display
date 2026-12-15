@@ -97,7 +97,8 @@ the server never gets your requests.
 | `.buffer_released` | The server is done reading one of the window's buffers. None comes for buffers with explicit sync. |
 | `.close` | The user asked to close the window. |
 | `.pointer` | With the `pointer` option, the pointer moved, a button changed, or the wheel turned. X11 only. |
-| `.window_buffers` | Wayland only. The buffers that `writeWindowBuffers` deferred now exist. |
+| `.window_buffers` | Wayland only. The buffers of the dma-buf images that `writeWindowBuffers` took now exist. |
+| `.window_images_wanted` | Wayland only. The window can now make buffers of the images of the last `writeWindowBuffers` call that made nothing. Call `writeWindowBuffers` with them again. |
 | `.window_buffers_refused` | Wayland only. The compositor failed the buffers of the dma-buf images that `writeWindowBuffers` took. The window has no buffers until your app calls `writeWindowBuffers` with other images, such as memfd ones. |
 | `.dmabuf_modifier`, `.dmabuf_main_device` | Wayland only, before `.ready`. They describe the dma-bufs the compositor takes. |
 | `.explicit_sync` | Wayland only, before `.ready`. The compositor takes a DRM timeline with each dma-buf image, for explicit sync. |
@@ -123,11 +124,12 @@ Your app presents frames from images in a memfd, on both protocols:
 5. When the window resizes, call `writeWindowBuffers` again once no frame is
    in flight.
 
-On Wayland, `writeWindowBuffers` returns null when the old buffers aren't
-destroyed yet. The new buffers come later, with a `.window_buffers` event.
-For dma-buf images, it always returns null, because the compositor makes
-their buffers. Then either `.window_buffers` or `.window_buffers_refused`
-comes.
+On Wayland, `writeWindowBuffers` makes nothing and returns null when the old
+buffers aren't destroyed yet. Once they are, a `.window_images_wanted` event
+asks for the images again. For dma-buf images, it always returns null,
+because the compositor makes their buffers. Then either `.window_buffers` or
+`.window_buffers_refused` comes. `writeWindowBuffers` doesn't keep the
+images, so their arrays and fds need only be valid during the call.
 On Wayland, the compositor maps the memfd. So that the compositor never
 reads past its end, grow the memfd and never shrink it.
 
